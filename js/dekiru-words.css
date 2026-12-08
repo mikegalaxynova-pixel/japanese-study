@@ -474,3 +474,52 @@ html[data-theme="n2"] .deleted-btn.has-items { color: #312e81; }
   font-weight: 800;
   cursor: pointer;
 }
+
+/* POS multi-select chips */
+.pos-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 100%;
+}
+.pos-label {
+  color: #fff;
+  font-weight: 800;
+  font-size: 0.92rem;
+  margin-right: 2px;
+}
+.pos-filters button {
+  min-height: 44px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  border: 1px solid rgba(255,255,255,0.45);
+  background: rgba(255,255,255,0.16);
+  color: #fff;
+  font-weight: 800;
+  font-size: 0.95rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.pos-filters button.on {
+  background: #fff;
+  color: #0f766e;
+  border-color: #fff;
+}
+.pos-filters button .pos-n {
+  font-size: 0.78rem;
+  font-weight: 800;
+  opacity: 0.9;
+  background: rgba(0,0,0,0.12);
+  border-radius: 999px;
+  padding: 0 6px;
+}
+.pos-filters button.on .pos-n { background: rgba(15,118,110,0.12); }
+.pos-filters button:focus-visible { outline: 3px solid #fff; outline-offset: 2px; }
+html[data-theme="n2"] .pos-filters button.on { color: #312e81; }
+@media (max-width: 390px) {
+  .pos-filters button { padding: 4px 9px; font-size: 0.88rem; min-height: 42px; }
+  .pos-label { font-size: 0.85rem; }
+}

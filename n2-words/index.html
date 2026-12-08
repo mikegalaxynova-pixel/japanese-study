@@ -15,7 +15,7 @@
 <link rel="icon" type="image/png" sizes="32x32" href="../icons/favicon-32.png">
 <link rel="icon" type="image/png" sizes="192x192" href="../icons/icon-192.png">
 <link rel="apple-touch-icon" sizes="180x180" href="../icons/apple-touch-icon.png">
-<link rel="stylesheet" href="../js/dekiru-words.css?v=12">
+<link rel="stylesheet" href="../js/dekiru-words.css?v=14">
 </head>
 <body>
 <a class="skip" href="#main">跳到内容</a>
@@ -24,14 +24,9 @@
     <a class="site-home" href="../index.html">← 首页</a>
   </div>
   <h1 id="page-title">JLPT N2 单词</h1>
-  <p class="lead" id="lead">N2 动词、形容词、名词共 1,901 个单词，按五十音统一复习。也可以只看某一词性。点一类的 ▶ 播放会慢慢读完；点单词可看详情。</p>
+  <p class="lead" id="lead">N2 动词、形容词、名词共 1,901 个单词，按五十音统一复习。词性可多选：名词／动词／形容词／其他（副词、寒暄、接续词等）。点一类的 ▶ 播放会慢慢读完；点单词可看详情。</p>
   <div class="header-tools">
-    <div class="level-filters" role="tablist" aria-label="词性">
-    <button type="button" data-level="all" class="on" aria-pressed="true">全部</button>
-    <button type="button" data-level="verb" aria-pressed="false">动词</button>
-    <button type="button" data-level="adj" aria-pressed="false">形容词</button>
-    <button type="button" data-level="noun" aria-pressed="false">名词</button>
-    </div>
+    <div class="pos-filters" id="pos-filters" role="group" aria-label="词性（可多选）"></div>
     <button type="button" id="btn-deleted" class="deleted-btn" aria-haspopup="dialog">已删除 (0)</button>
   </div>
   <p class="hint hint-head">注意：手机锁屏或切到后台后，朗读一般会停止。请保持屏幕亮着（播放时本页会尽量防止自动锁屏）。</p>
@@ -107,6 +102,7 @@ window.DEKIRU_CONFIG = {
   storageKey: "n2_words_v1",
   swUrl: "../sw.js",
   theme: "n2",
+  levelFilter: false,
   filters: [
     { id: "all", label: "全部" },
     { id: "verb", label: "动词" },
@@ -125,13 +121,13 @@ window.DEKIRU_CONFIG = {
     noun: "JLPT N2 名词"
   },
   leads: {
-    all: "N2 动词、形容词、名词共 {n} 个单词，按五十音统一复习。也可以只看某一词性。点一类的 ▶ 播放会慢慢读完；点单词可看详情。",
+    all: "N2 动词、形容词、名词共 {n} 个单词，按五十音统一复习。词性可多选：名词／动词／形容词／其他（副词、寒暄、接续词等）。点一类的 ▶ 播放会慢慢读完；点单词可看详情。",
     verb: "N2 动词 {n} 个，按五十音分组。点一类的 ▶ 播放，会慢慢把这类词全部读出来；点单词可看详情。",
     adj: "N2 形容词 {n} 个，按五十音分组。点一类的 ▶ 播放，会慢慢把这类词全部读出来；点单词可看详情。",
     noun: "N2 名词（含副词、寒暄等）{n} 个，按五十音分组。点一类的 ▶ 播放，会慢慢把这类词全部读出来；点单词可看详情。"
   }
 };
 </script>
-<script src="../js/dekiru-words.js?v=12" defer></script>
+<script src="../js/dekiru-words.js?v=14" defer></script>
 </body>
 </html>

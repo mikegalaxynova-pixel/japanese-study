@@ -14,6 +14,9 @@
   var groupsById = {};
   var filteredGroups = [];
   var filterLevel = "all";
+  var POS_ORDER = ["noun", "verb", "adj", "other"];
+  var POS_LABELS = { noun: "名词", verb: "动词", adj: "形容词", other: "其他" };
+  var posSel = [];
   var viewGroup = null;
   var playlist = [];
   var playSource = { type: "group", id: null };
@@ -113,7 +116,8 @@
         loop: loopOn,
         random: randomOn,
         readZh: readZh,
-        filter: filterLevel
+        filter: filterLevel,
+        pos: posSel.slice()
       }));
       try { localStorage.setItem(READ_ZH_KEY, readZh ? "1" : "0"); } catch (e2) {}
     } catch (e) {}
@@ -701,7 +705,40 @@
     return html;
   }
 
+  function posBucketsOf(w) {
+    if (w && Array.isArray(w.posb) && w.posb.length) {
+      return w.posb.filter(function (x) { return POS_ORDER.indexOf(x) !== -1; });
+    }
+    var pos = String((w && w.pos) || "");
+    var out = [];
+    pos.split("／").forEach(function (part) {
+      part = part.replace(/（初級）|（初中級）/g, "");
+      var b = part === "动词" ? "verb" : part === "形容词" ? "adj" : part === "名词" ? "noun" : "other";
+      if (out.indexOf(b) === -1) out.push(b);
+    });
+    return out.length ? out : ["other"];
+  }
+
+  function posActive() {
+    return posSel.length > 0 && posSel.length < POS_ORDER.length;
+  }
+
+  function wordInPos(w) {
+    if (!posActive()) return true;
+    var b = posBucketsOf(w);
+    for (var i = 0; i < b.length; i++) {
+      if (posSel.indexOf(b[i]) !== -1) return true;
+    }
+    return false;
+  }
+
+  function levelFilterEnabled() {
+    return cfg.levelFilter !== false;
+  }
+
   function wordInFilter(w) {
+    if (!wordInPos(w)) return false;
+    if (!levelFilterEnabled()) return true;
     if (filterLevel === "all") return true;
     return (w.levels || []).indexOf(filterLevel) !== -1;
   }
@@ -716,14 +753,28 @@
     return !!(k && deletedSet[k]);
   }
 
+  // v14: katakana readings were normalized to hiragana, so old deleted keys
+  // (id + "\t" + katakana reading) are rewritten to the hiragana reading.
+  function kataToHiraKey(k) {
+    var tab = k.indexOf("\t");
+    if (tab === -1) return k;
+    var r = k.slice(tab + 1).replace(/[\u30a1-\u30f6]/g, function (c) {
+      return String.fromCharCode(c.charCodeAt(0) - 0x60);
+    });
+    return k.slice(0, tab + 1) + r;
+  }
+
   function loadDeleted() {
     deletedSet = {};
     deletedOrder = [];
+    var changed = false;
     try {
       var raw = JSON.parse(localStorage.getItem(DELETED_KEY) || "[]");
       if (!Array.isArray(raw)) raw = [];
       raw.forEach(function (k) {
         k = String(k || "");
+        var nk = kataToHiraKey(k);
+        if (nk !== k) { k = nk; changed = true; }
         if (!k || deletedSet[k]) return;
         deletedSet[k] = true;
         deletedOrder.push(k);
@@ -732,6 +783,7 @@
       deletedSet = {};
       deletedOrder = [];
     }
+    if (changed) saveDeleted();
   }
 
   function saveDeleted() {
@@ -1002,15 +1054,95 @@
     return n;
   }
 
+  function countFor(level, posList) {
+    var n = 0;
+    if (!data) return 0;
+    var savedLevel = filterLevel;
+    var savedPos = posSel;
+    filterLevel = level;
+    posSel = posList;
+    (data.groups || []).forEach(function (g) {
+      (g.words || []).forEach(function (w) {
+        if (wordInFilter(w) && !isDeleted(w)) n++;
+      });
+    });
+    filterLevel = savedLevel;
+    posSel = savedPos;
+    return n;
+  }
+
+  function ensurePosBar() {
+    var bar = document.getElementById("pos-filters");
+    if (bar && bar.querySelector("button[data-pos]")) return bar;
+    var tools = document.querySelector(".header-tools");
+    if (!bar && !tools) return null;
+    if (!bar) bar = document.createElement("div");
+    bar.id = "pos-filters";
+    bar.className = "pos-filters";
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "词性（可多选）");
+    var lab = document.createElement("span");
+    lab.className = "pos-label";
+    lab.textContent = "词性";
+    bar.appendChild(lab);
+    var all = document.createElement("button");
+    all.type = "button";
+    all.setAttribute("data-pos", "all");
+    all.textContent = "全部";
+    bar.appendChild(all);
+    POS_ORDER.forEach(function (id) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.setAttribute("data-pos", id);
+      b.innerHTML = '<span class="pos-name"></span><span class="pos-n"></span>';
+      b.querySelector(".pos-name").textContent = POS_LABELS[id];
+      bar.appendChild(b);
+    });
+    if (tools && bar.parentNode !== tools) tools.appendChild(bar);
+    bar.addEventListener("click", function (ev) {
+      var btn = ev.target.closest ? ev.target.closest("button[data-pos]") : null;
+      if (!btn) return;
+      togglePos(btn.getAttribute("data-pos"));
+    });
+    return bar;
+  }
+
+  function updatePosBar() {
+    var bar = ensurePosBar();
+    if (!bar) return;
+    var active = posActive();
+    var buttons = bar.querySelectorAll("button[data-pos]");
+    for (var i = 0; i < buttons.length; i++) {
+      var id = buttons[i].getAttribute("data-pos");
+      var on = id === "all" ? !active : (active && posSel.indexOf(id) !== -1);
+      buttons[i].classList.toggle("on", on);
+      buttons[i].setAttribute("aria-pressed", on ? "true" : "false");
+      if (id !== "all") {
+        var n = countFor(filterLevel, [id]);
+        var span = buttons[i].querySelector(".pos-n");
+        if (span) span.textContent = String(n);
+        buttons[i].setAttribute("aria-label", POS_LABELS[id] + "，" + n + " 个词");
+      }
+    }
+  }
+
+  function posSummaryText() {
+    if (!posActive()) return "";
+    return POS_ORDER.filter(function (x) { return posSel.indexOf(x) !== -1; })
+      .map(function (x) { return POS_LABELS[x]; }).join("＋");
+  }
+
   function updateChrome() {
     var theme = cfg.theme || "";
     if (theme) document.documentElement.setAttribute("data-theme", theme);
     document.documentElement.setAttribute("data-level", filterLevel === "all" ? (theme || "all") : filterLevel);
-    var buttons = document.querySelectorAll(".level-filters button");
-    for (var i = 0; i < buttons.length; i++) {
-      var on = buttons[i].getAttribute("data-level") === filterLevel;
-      buttons[i].classList.toggle("on", on);
-      buttons[i].setAttribute("aria-pressed", on ? "true" : "false");
+    if (levelFilterEnabled()) {
+      var buttons = document.querySelectorAll(".level-filters button[data-level]");
+      for (var i = 0; i < buttons.length; i++) {
+        var on = buttons[i].getAttribute("data-level") === filterLevel;
+        buttons[i].classList.toggle("on", on);
+        buttons[i].setAttribute("aria-pressed", on ? "true" : "false");
+      }
     }
     var titles = cfg.titles || {
       all: "できる日本語 初級＋初中級",
@@ -1019,25 +1151,38 @@
     };
     var h1 = document.getElementById("page-title");
     var lead = document.getElementById("lead");
-    if (h1) h1.textContent = titles[filterLevel] || titles.all || "";
+    var titleKey = levelFilterEnabled() ? filterLevel : "all";
+    if (h1) h1.textContent = titles[titleKey] || titles.all || "";
     var n = filteredTotal();
     if (lead) {
       var leads = cfg.leads || {
-        all: "初級与初中級共 {n} 个单词（同一词、同一读音已合并），按五十音统一复习。也可以只看初級或初中級。点一类的 ▶ 播放会慢慢读完；点单词可看详情。",
+        all: "初級与初中級共 {n} 个单词（同一词、同一读音已合并），按五十音统一复习。也可以只看初級或初中級，或按词性多选（名词／动词／形容词／其他）。点一类的 ▶ 播放会慢慢读完；点单词可看详情。",
         shokyu: "初級 {n} 个单词按五十音分组。点一类的 ▶ 播放，会慢慢把这类词全部读出来；点单词可看详情。",
         shochukyu: "初中級 {n} 个单词（含第7–9课课内短语）按五十音分组。点一类的 ▶ 播放，会慢慢把这类词全部读出来；点单词可看详情。"
       };
-      var tpl = leads[filterLevel] || leads.all || "";
-      lead.textContent = tpl.replace(/\{n\}/g, String(n));
+      var tpl = leads[titleKey] || leads.all || "";
+      var txt = tpl.replace(/\{n\}/g, String(n));
+      var ps = posSummaryText();
+      if (ps) {
+        txt = "当前筛选：" + ps + "，共 " + n + " 个词。再点一次可取消；一个都不选或四个都选＝全部。";
+      }
+      lead.textContent = txt;
     }
-    document.title = (titles[filterLevel] || titles.all || "") + (cfg.titleSuffix || "单词朗读｜按五十音");
+    document.title = (titles[titleKey] || titles.all || "") + (cfg.titleSuffix || "单词朗读｜按五十音");
     updateDeletedBtn();
+    updatePosBar();
   }
 
   function syncUrl() {
     try {
       var url = new URL(location.href);
-      url.searchParams.set("level", filterLevel);
+      if (levelFilterEnabled()) url.searchParams.set("level", filterLevel);
+      else url.searchParams.delete("level");
+      if (posActive()) {
+        url.searchParams.set("pos", POS_ORDER.filter(function (x) { return posSel.indexOf(x) !== -1; }).join(","));
+      } else {
+        url.searchParams.delete("pos");
+      }
       history.replaceState(null, "", url.pathname + url.search + url.hash);
     } catch (e) {}
   }
@@ -1056,26 +1201,35 @@
     return knownFilters().indexOf(lv) !== -1;
   }
 
-  function setFilter(lv) {
-    if (!isKnownFilter(lv)) lv = "all";
+  function normalizePosList(list) {
+    var out = [];
+    (list || []).forEach(function (x) {
+      x = String(x || "").trim().toLowerCase();
+      if (x === "adjective") x = "adj";
+      if (x === "others") x = "other";
+      if (POS_ORDER.indexOf(x) !== -1 && out.indexOf(x) === -1) out.push(x);
+    });
+    if (out.length === POS_ORDER.length) return [];
+    return POS_ORDER.filter(function (x) { return out.indexOf(x) !== -1; });
+  }
+
+  function refilter(keepView) {
     var cur = currentItem();
     if (playing) stopPlay(false);
-    filterLevel = lv;
     rebuildGroups();
     var gid = null;
     var start = 0;
     if (cur) {
-      for (var i = 0; i < filteredGroups.length; i++) {
+      for (var i = 0; i < filteredGroups.length && !gid; i++) {
         var g = filteredGroups[i];
         for (var j = 0; j < g.words.length; j++) {
           var w = g.words[j];
-          if (w.id === cur.word.id || (w.w === cur.word.w && w.r === cur.word.r)) {
+          if (wordKey(w) === wordKey(cur.word)) {
             gid = g.id;
             start = j;
             break;
           }
         }
-        if (gid) break;
       }
     }
     if (!gid) {
@@ -1086,6 +1240,7 @@
     else {
       playlist = [];
       index = 0;
+      viewGroup = null;
       renderCats();
       renderList();
       showNow(null);
@@ -1094,6 +1249,37 @@
     updateChrome();
     syncUrl();
     saveSettings();
+  }
+
+  function setFilter(lv) {
+    if (!levelFilterEnabled()) lv = "all";
+    if (!isKnownFilter(lv)) lv = "all";
+    filterLevel = lv;
+    refilter();
+  }
+
+  function togglePos(id) {
+    if (id === "all") {
+      posSel = [];
+    } else if (POS_ORDER.indexOf(id) !== -1) {
+      var next = posSel.slice();
+      var k = next.indexOf(id);
+      if (k === -1) next.push(id);
+      else next.splice(k, 1);
+      posSel = normalizePosList(next);
+    }
+    refilter();
+  }
+
+  function bindLevelButtons() {
+    var buttons = document.querySelectorAll(".level-filters button[data-level]");
+    for (var i = 0; i < buttons.length; i++) {
+      (function (btn) {
+        btn.addEventListener("click", function () {
+          setFilter(btn.getAttribute("data-level"));
+        });
+      })(buttons[i]);
+    }
   }
 
   function badgeHtml(text, cls) {
@@ -1201,7 +1387,7 @@
     (w.confuse || []).forEach(function (j, i) {
       var box = el.sheet.querySelector('[data-confuse="' + i + '"]');
       if (!box) return;
-      var line = (j.w || "") + (j.r ? "  " + j.r : "") + (j.zh ? "  " + j.zh : "");
+      var line = (j.w || "") + (j.r ? "  " + j.r : "") + (j.zh ? "  " + j.zh : "") + (j.status ? "  · " + j.status : "");
       box.innerHTML = "<b></b>" + (j.tip || j.exp ? "<div></div>" : "");
       box.querySelector("b").textContent = line;
       if (j.tip || j.exp) box.querySelector("div:last-child").textContent = j.tip || j.exp;
@@ -1414,6 +1600,7 @@
         try { if (window.speechSynthesis) speechSynthesis.resume(); } catch (e) {}
       }
     });
+    bindLevelButtons();
   }
 
   window.__dekiruPlayer = {
@@ -1439,6 +1626,8 @@
         sheetOpen: !!(el.sheet && !el.sheet.hidden),
         sheetWord: sheetItem ? sheetItem.word.w : null,
         filter: filterLevel,
+        pos: posSel.slice(),
+        posActive: posActive(),
         filteredTotal: filteredTotal(),
         deletedCount: deletedCount()
       };
@@ -1505,10 +1694,22 @@
         var sharedZh = loadSharedReadZh();
         if (sharedZh !== null) readZh = sharedZh;
         var q = "";
-        try { q = new URLSearchParams(location.search).get("level") || ""; } catch (e) {}
-        if (isKnownFilter(q)) filterLevel = q;
+        var qp = null;
+        try {
+          var sp = new URLSearchParams(location.search);
+          q = sp.get("level") || "";
+          if (sp.has("pos")) qp = sp.get("pos") || "";
+        } catch (e) {}
+        if (!levelFilterEnabled()) {
+          // N2 page: the old ?level=verb/adj/noun was a single POS filter.
+          filterLevel = "all";
+          if (qp === null && ["verb", "adj", "noun", "other"].indexOf(q) !== -1) qp = q;
+        } else if (isKnownFilter(q)) filterLevel = q;
         else if (isKnownFilter(s.filter)) filterLevel = s.filter;
         else filterLevel = "all";
+        if (qp !== null) posSel = normalizePosList(qp.split(","));
+        else if (Array.isArray(s.pos)) posSel = normalizePosList(s.pos);
+        else posSel = [];
         rebuildGroups();
         updateChrome();
         var gid = s.group && groupsById[s.group] ? s.group : (filteredGroups[0] && filteredGroups[0].id);

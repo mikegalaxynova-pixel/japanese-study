@@ -304,7 +304,7 @@
     if (window.speechSynthesis) {
       speechSynthesis.addEventListener("voiceschanged", pickVoice, { once: true });
     }
-    fetch("data.json?v=13")
+    fetch("data.json?v=14")
       .then(function (r) { if (!r.ok) throw new Error("load"); return r.json(); })
       .then(function (json) {
         data = json;
