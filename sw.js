@@ -1,5 +1,5 @@
 /* Basic offline cache for the Japanese study static pages. */
-const CACHE_NAME = "japanese-study-v14";
+const CACHE_NAME = "japanese-study-v15";
 const PRECACHE = [
   "./",
   "./index.html",
@@ -45,6 +45,7 @@ const PRECACHE = [
   "./shochukyu/nouns.html",
   "./shochukyu/grammar.html",
   "./shochukyu/lesson7-9.html",
+  "./shochukyu/lesson13-15.html",
   "./kanji-words/",
   "./kanji-words/index.html",
   "./kanji-words/words.json",
