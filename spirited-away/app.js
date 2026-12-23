@@ -1392,7 +1392,7 @@
 
   applyFont();
 
-  fetch("data.json?v=22")
+  fetch("data.json?v=23")
     .then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
