@@ -1,5 +1,5 @@
 /* Basic offline cache for the Japanese study static pages. */
-const CACHE_NAME = "japanese-study-v20";
+const CACHE_NAME = "japanese-study-v21";
 const PRECACHE = [
   "./",
   "./index.html",

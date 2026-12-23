@@ -39,13 +39,13 @@
   }
 }
 * { box-sizing: border-box; }
-html { overflow-x: hidden; max-width: 100%; -webkit-text-size-adjust: 100%; }
+html { overflow-x: clip; max-width: 100%; -webkit-text-size-adjust: 100%; }
 body {
   margin: 0;
   background: var(--bg);
   color: var(--ink);
   font: 17px/1.6 system-ui, -apple-system, "Hiragino Sans", "Noto Sans CJK JP", "PingFang SC", "Noto Sans SC", sans-serif;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 a { color: var(--teal); }
 button, select, input { font: inherit; color: inherit; }
