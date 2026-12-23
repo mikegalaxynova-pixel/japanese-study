@@ -4,18 +4,22 @@
   var DATA = null;
   var LINE_MAP = {};
   var SCENE_MAP = {};
+  var IDB_NAME = "sa_local_media_v1";
+  var IDB_STORE = "media";
+  var MAX_CACHE_BYTES = 250 * 1024 * 1024; // 250 MB
 
   var state = {
-    tab: "script", // script | verbs | words | grammar
+    tab: "script",
     scene: 1,
     search: "",
     starOnly: false,
     unmasteredOnly: false,
-    maskMode: "all", // all | hide-jp | hide-zh | hide-yomi
+    maskMode: "all",
     expandAll: false,
     rate: parseFloat(localStorage.getItem("sa_rate") || "0.85"),
     repeat: localStorage.getItem("sa_read_repeat") === "1",
     readZh: localStorage.getItem("sa_read_zh") === "1",
+    offset: parseFloat(localStorage.getItem("sa_time_offset") || "0") || 0,
     mastered: loadMastered(),
     revealed: {},
     expanded: {},
@@ -23,7 +27,20 @@
     playingId: null,
     loopId: null,
     seqPlaying: false,
+    // Local media state
+    mediaUrl: null,
+    mediaName: "",
+    mediaIsVideo: false,
+    mediaCached: false,
+    mediaHint: "",
+    playSource: "tts", // "media" | "tts"
+    videoCollapsed: false,
+    videoLarge: false,
   };
+
+  var mediaEl = null; // active <video> or <audio> element
+  var segmentTimer = null;
+  var playToken = 0;
 
   function loadMastered() {
     try {
@@ -45,6 +62,17 @@
     });
   }
 
+  function fmtTime(sec) {
+    if (sec == null || isNaN(sec)) return "00:00";
+    sec = Math.max(0, Math.floor(sec));
+    var h = Math.floor(sec / 3600);
+    var m = Math.floor((sec % 3600) / 60);
+    var s = sec % 60;
+    var mm = (m < 10 ? "0" : "") + m;
+    var ss = (s < 10 ? "0" : "") + s;
+    return h > 0 ? (h + ":" + mm + ":" + ss) : (mm + ":" + ss);
+  }
+
   function spkClass(sp) {
     if (sp === "千" || sp === "千尋") return "chihiro";
     if (sp === "ハク様" || sp === "ハク" || sp === "白竜") return "haku";
@@ -53,14 +81,199 @@
     return "";
   }
 
-  // ---- Speech Synthesis (always feeds normal kanji-kana to ja-JP!) ----
-  var speakToken = 0;
-  function stopSpeech() {
-    speakToken++;
+  // ---- IndexedDB persistence for local audio / <=250MB files ----
+  function openIdb() {
+    return new Promise(function (resolve, reject) {
+      if (!window.indexedDB) return reject(new Error("no idb"));
+      var req = indexedDB.open(IDB_NAME, 1);
+      req.onupgradeneeded = function () {
+        if (!req.result.objectStoreNames.contains(IDB_STORE)) {
+          req.result.createObjectStore(IDB_STORE);
+        }
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error); };
+    });
+  }
+  function saveMediaToIdb(rec) {
+    return openIdb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).put(rec, "current");
+        tx.oncomplete = function () { resolve(true); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    }).catch(function () { return false; });
+  }
+  function loadMediaFromIdb() {
+    return openIdb().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(IDB_STORE, "readonly");
+        var req = tx.objectStore(IDB_STORE).get("current");
+        req.onsuccess = function () { resolve(req.result || null); };
+        req.onerror = function () { reject(req.error); };
+      });
+    }).catch(function () { return null; });
+  }
+  function clearMediaIdb() {
+    return openIdb().then(function (db) {
+      return new Promise(function (resolve) {
+        var tx = db.transaction(IDB_STORE, "readwrite");
+        tx.objectStore(IDB_STORE).delete("current");
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { resolve(); };
+      });
+    }).catch(function () {});
+  }
+
+  function isVideoFile(name, mime) {
+    if (mime && mime.indexOf("video/") === 0) return true;
+    return /.(mp4|mkv|webm|mov|m4v|avi)$/i.test(name || "");
+  }
+
+  function mountLocalMedia(blob, name, mime, fromCache) {
+    stopAll();
+    if (state.mediaUrl) {
+      try { URL.revokeObjectURL(state.mediaUrl); } catch (e) {}
+    }
+    state.mediaUrl = URL.createObjectURL(blob);
+    state.mediaName = name || "本地媒体";
+    state.mediaIsVideo = isVideoFile(name, mime || blob.type);
+    state.playSource = "media";
+    state.videoCollapsed = false;
+    if (fromCache) {
+      state.mediaCached = true;
+      state.mediaHint = "已从浏览器本地缓存自动恢复";
+    } else if (!state.mediaIsVideo || blob.size <= MAX_CACHE_BYTES) {
+      state.mediaCached = true;
+      state.mediaHint = "已缓存到本地，下次打开自动恢复";
+      saveMediaToIdb({ blob: blob, name: state.mediaName, type: mime || blob.type });
+    } else {
+      state.mediaCached = false;
+      state.mediaHint = "视频已直接加载（大文件不占缓存，刷新后重选即可）";
+      clearMediaIdb();
+    }
+    renderMediaDock();
+    renderControls();
+  }
+
+  function removeLocalMedia() {
+    stopAll();
+    if (state.mediaUrl) {
+      try { URL.revokeObjectURL(state.mediaUrl); } catch (e) {}
+    }
+    state.mediaUrl = null;
+    state.mediaName = "";
+    state.mediaIsVideo = false;
+    state.mediaCached = false;
+    state.mediaHint = "";
+    state.playSource = "tts";
+    mediaEl = null;
+    clearMediaIdb();
+    renderMediaDock();
+    renderControls();
+  }
+
+  function renderMediaDock() {
+    var dock = document.getElementById("media-dock");
+    if (!state.mediaUrl) {
+      dock.hidden = true;
+      dock.innerHTML = "";
+      mediaEl = null;
+      return;
+    }
+    dock.hidden = false;
+    var offStr = (state.offset >= 0 ? "+" : "") + state.offset.toFixed(1) + "s";
+    var nowLine = state.playingId && LINE_MAP[state.playingId] ? ("#" + state.playingId + " " + LINE_MAP[state.playingId].jp) : state.mediaHint;
+
+    var html =
+      '<div class="media-inner">' +
+        '<div class="media-bar">' +
+          '<div class="media-title">' + (state.mediaIsVideo ? "🎬 " : "🎵 ") + esc(state.mediaName) + '</div>' +
+          '<div class="media-btns">' +
+            '<button type="button" class="mbtn' + (state.playSource === "media" ? " on" : "") + '" id="m-src-media">原声</button>' +
+            '<button type="button" class="mbtn' + (state.playSource === "tts" ? " on" : "") + '" id="m-src-tts">机器朗读</button>' +
+            (state.mediaIsVideo
+              ? '<button type="button" class="mbtn" id="m-toggle-vis">' + (state.videoCollapsed ? "展开画面" : "收起画面") + '</button>' +
+                '<button type="button" class="mbtn" id="m-toggle-size">' + (state.videoLarge ? "小画面" : "大画面") + '</button>'
+              : '') +
+            '<button type="button" class="mbtn warn" id="m-remove">移除</button>' +
+          '</div>' +
+        '</div>' +
+        (state.mediaIsVideo
+          ? '<div class="video-stage' + (state.videoCollapsed ? " collapsed" : "") + (state.videoLarge ? " large" : "") + '">' +
+              '<video id="media-el" playsinline controls preload="metadata" src="' + state.mediaUrl + '"></video>' +
+            '</div>'
+          : '<div class="audio-row">' +
+              '<button type="button" class="mbtn on" id="m-play-toggle">▶ 播放</button>' +
+              '<input type="range" class="seek" id="m-seek" min="0" max="7472" step="0.1" value="0">' +
+              '<span class="audio-time" id="m-time">00:00 / 2:04:32</span>' +
+              '<audio id="media-el" preload="metadata" src="' + state.mediaUrl + '"></audio>' +
+            '</div>') +
+        '<div class="media-subrow">' +
+          '<span class="media-now" id="m-now">' + esc(nowLine) + '</span>' +
+          '<div class="offset-grp">' +
+            '<span>微调:</span>' +
+            '<button type="button" class="mbtn" data-off="-0.5">-0.5s</button>' +
+            '<button type="button" class="mbtn" data-off="-0.1">-0.1s</button>' +
+            '<button type="button" class="mbtn" data-off="reset" id="m-off-val">' + offStr + '</button>' +
+            '<button type="button" class="mbtn" data-off="0.1">+0.1s</button>' +
+            '<button type="button" class="mbtn" data-off="0.5">+0.5s</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>';
+
+    // Preserve existing media element time if only toggling UI? Full rebuild only on mount/remove!
+    dock.innerHTML = html;
+    mediaEl = document.getElementById("media-el");
+    if (mediaEl) {
+      mediaEl.playbackRate = state.rate;
+      mediaEl.addEventListener("timeupdate", onMediaTimeUpdate);
+      mediaEl.addEventListener("play", syncAudioBarBtn);
+      mediaEl.addEventListener("pause", syncAudioBarBtn);
+      mediaEl.addEventListener("loadedmetadata", function () {
+        var sk = document.getElementById("m-seek");
+        if (sk && isFinite(mediaEl.duration)) sk.max = String(mediaEl.duration);
+        syncAudioTime();
+      });
+    }
+    var sk = document.getElementById("m-seek");
+    if (sk) {
+      sk.addEventListener("input", function () {
+        if (mediaEl) mediaEl.currentTime = parseFloat(sk.value) || 0;
+        syncAudioTime();
+      });
+    }
+  }
+
+  function syncAudioBarBtn() {
+    var b = document.getElementById("m-play-toggle");
+    if (b && mediaEl) b.textContent = mediaEl.paused ? "▶ 播放" : "⏸ 暂停";
+  }
+  function syncAudioTime() {
+    if (!mediaEl) return;
+    var sk = document.getElementById("m-seek");
+    var tm = document.getElementById("m-time");
+    if (sk && !sk.matches(":active")) sk.value = String(mediaEl.currentTime || 0);
+    if (tm) tm.textContent = fmtTime(mediaEl.currentTime || 0) + " / " + fmtTime(isFinite(mediaEl.duration) ? mediaEl.duration : 7472);
+  }
+  function setNowText(txt) {
+    var n = document.getElementById("m-now");
+    if (n) n.textContent = txt;
+  }
+
+  // ---- Stop / Speech / Media playback ----
+  function clearSegmentWatch() {
+    if (segmentTimer) { clearInterval(segmentTimer); segmentTimer = null; }
+  }
+  function stopAll() {
+    playToken++;
+    clearSegmentWatch();
     state.playingId = null;
     state.loopId = null;
     state.seqPlaying = false;
     try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch (e) {}
+    try { if (mediaEl && !mediaEl.paused) mediaEl.pause(); } catch (e) {}
     updatePlayUI();
   }
 
@@ -75,9 +288,9 @@
   }
 
   function speakOnce(text, lang, rate, token, onDone) {
-    if (token !== speakToken) return;
+    if (token !== playToken) return;
     if (!("speechSynthesis" in window) || !text) {
-      if (onDone) setTimeout(onDone, 120);
+      if (onDone) setTimeout(onDone, 100);
       return;
     }
     var u = new SpeechSynthesisUtterance(text);
@@ -85,30 +298,86 @@
     u.rate = rate;
     var v = pickVoice(lang.slice(0, 2).toLowerCase());
     if (v) u.voice = v;
-    u.onend = function () { if (token === speakToken && onDone) onDone(); };
-    u.onerror = function () { if (token === speakToken && onDone) onDone(); };
+    u.onend = function () { if (token === playToken && onDone) onDone(); };
+    u.onerror = function () { if (token === playToken && onDone) onDone(); };
     window.speechSynthesis.speak(u);
   }
 
-  function playPair(jpText, zhText, token, onDone) {
+  function useLocalMedia() {
+    return !!(state.mediaUrl && mediaEl && state.playSource === "media");
+  }
+
+  function playMediaClip(line, token, onDone) {
+    if (token !== playToken || !mediaEl) return;
+    var start = Math.max(0, (line.t0 || 0) + state.offset);
+    var end = Math.max(start + 0.4, (line.t1 || start + 2) + state.offset);
+    if (isFinite(mediaEl.duration) && mediaEl.duration > 0) {
+      start = Math.min(start, Math.max(0, mediaEl.duration - 0.3));
+      end = Math.min(end, mediaEl.duration);
+    }
+    mediaEl.playbackRate = state.rate;
+    mediaEl.currentTime = start;
+    setNowText("#" + line.id + " " + line.speaker + "：" + line.jp);
+    var p = mediaEl.play();
+    if (p && p.catch) p.catch(function () {});
+    clearSegmentWatch();
+    segmentTimer = setInterval(function () {
+      if (token !== playToken || !mediaEl) { clearSegmentWatch(); return; }
+      syncAudioTime();
+      if (mediaEl.ended || mediaEl.currentTime >= end) {
+        clearSegmentWatch();
+        if (!mediaEl.paused) mediaEl.pause();
+        if (onDone) onDone();
+      }
+    }, 60);
+  }
+
+  function onMediaTimeUpdate() {
+    syncAudioTime();
+    // If user manually scrubs/plays the video freely (not in clip watch), highlight matching line!
+    if (!segmentTimer && mediaEl && !mediaEl.paused && DATA && state.tab === "script") {
+      var t = mediaEl.currentTime - state.offset;
+      var lines = DATA.lines;
+      // Binary search for active line
+      var lo = 0, hi = lines.length - 1, hit = null;
+      while (lo <= hi) {
+        var mid = (lo + hi) >> 1;
+        if (t < lines[mid].t0) hi = mid - 1;
+        else if (t > lines[mid].t1) lo = mid + 1;
+        else { hit = lines[mid]; break; }
+      }
+      if (hit && hit.id !== state.playingId) {
+        state.playingId = hit.id;
+        setNowText("#" + hit.id + " " + hit.speaker + "：" + hit.jp);
+        updatePlayUI();
+      }
+    }
+  }
+
+  function playLineOncePair(line, token, onDone) {
     var rounds = state.repeat ? 2 : 1;
     var r = 0;
     function step() {
-      if (token !== speakToken) return;
+      if (token !== playToken) return;
       if (r >= rounds) { if (onDone) onDone(); return; }
       r++;
-      speakOnce(jpText, "ja-JP", state.rate, token, function () {
-        if (token !== speakToken) return;
-        if (state.readZh && zhText) {
+      var afterJp = function () {
+        if (token !== playToken) return;
+        if (state.readZh && line.zh) {
           setTimeout(function () {
-            speakOnce(zhText, "zh-CN", Math.min(1.05, state.rate + 0.1), token, function () {
-              setTimeout(step, 260);
+            speakOnce(line.zh, "zh-CN", Math.min(1.05, state.rate + 0.1), token, function () {
+              setTimeout(step, 220);
             });
-          }, 180);
+          }, 140);
         } else {
-          setTimeout(step, 260);
+          setTimeout(step, 220);
         }
-      });
+      };
+      if (useLocalMedia()) {
+        playMediaClip(line, token, afterJp);
+      } else {
+        speakOnce(line.jp, "ja-JP", state.rate, token, afterJp);
+      }
     }
     step();
   }
@@ -117,20 +386,20 @@
     var line = LINE_MAP[lid];
     if (!line) return;
     if (loop && state.loopId === lid) {
-      stopSpeech();
+      stopAll();
       return;
     }
-    stopSpeech();
-    var token = speakToken;
+    stopAll();
+    var token = playToken;
     state.playingId = lid;
     state.loopId = loop ? lid : null;
     updatePlayUI();
     function run() {
-      if (token !== speakToken) return;
-      playPair(line.jp, line.zh, token, function () {
-        if (token !== speakToken) return;
+      if (token !== playToken) return;
+      playLineOncePair(line, token, function () {
+        if (token !== playToken) return;
         if (state.loopId === lid) {
-          setTimeout(run, 500);
+          setTimeout(run, 320);
         } else {
           state.playingId = null;
           updatePlayUI();
@@ -141,26 +410,44 @@
   }
 
   function playTextRaw(jpText, zhText) {
-    stopSpeech();
-    var token = speakToken;
-    playPair(jpText, zhText, token, function () {});
+    stopAll();
+    var token = playToken;
+    var rounds = state.repeat ? 2 : 1;
+    var r = 0;
+    function step() {
+      if (token !== playToken || r >= rounds) return;
+      r++;
+      speakOnce(jpText, "ja-JP", state.rate, token, function () {
+        if (token !== playToken) return;
+        if (state.readZh && zhText) {
+          setTimeout(function () {
+            speakOnce(zhText, "zh-CN", Math.min(1.05, state.rate + 0.1), token, function () {
+              setTimeout(step, 220);
+            });
+          }, 140);
+        } else {
+          setTimeout(step, 220);
+        }
+      });
+    }
+    step();
   }
 
   function playSceneSequential() {
     if (state.seqPlaying) {
-      stopSpeech();
+      stopAll();
       return;
     }
     var list = getVisibleLines();
     if (!list.length) return;
-    stopSpeech();
-    var token = speakToken;
+    stopAll();
+    var token = playToken;
     state.seqPlaying = true;
     var idx = 0;
     function next() {
-      if (token !== speakToken) return;
+      if (token !== playToken) return;
       if (idx >= list.length) {
-        stopSpeech();
+        stopAll();
         return;
       }
       var line = list[idx++];
@@ -168,8 +455,8 @@
       updatePlayUI();
       var el = document.getElementById("line-" + line.id);
       if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      playPair(line.jp, line.zh, token, function () {
-        setTimeout(next, 420);
+      playLineOncePair(line, token, function () {
+        setTimeout(next, 240);
       });
     }
     next();
@@ -178,7 +465,7 @@
   function updatePlayUI() {
     var seqBtn = document.getElementById("btn-seq");
     if (seqBtn) {
-      seqBtn.textContent = state.seqPlaying ? "⏹ 停止连播" : "▶ 连播本幕";
+      seqBtn.textContent = state.seqPlaying ? "⏹ 停止连播" : (useLocalMedia() ? "▶ 连播原声" : "▶ 连播本幕");
       seqBtn.className = "btn " + (state.seqPlaying ? "danger" : "primary");
     }
     var cards = document.querySelectorAll(".line-card");
@@ -243,7 +530,7 @@
           '<button type="button" class="btn" id="btn-next"' + (state.scene === 0 || state.scene >= DATA.scenes.length ? " disabled" : "") + '>下一幕 ▶</button>' +
         '</div>' +
         '<div class="row">' +
-          '<button type="button" class="btn ' + (state.seqPlaying ? "danger" : "primary") + '" id="btn-seq">' + (state.seqPlaying ? "⏹ 停止连播" : "▶ 连播本幕") + '</button>' +
+          '<button type="button" class="btn ' + (state.seqPlaying ? "danger" : "primary") + '" id="btn-seq">' + (state.seqPlaying ? "⏹ 停止连播" : (useLocalMedia() ? "▶ 连播原声" : "▶ 连播本幕")) + '</button>' +
           '<div class="chip-group"><span class="chip-lbl">语速</span>' +
             [0.7, 0.85, 1.0].map(function (r) {
               return '<button type="button" class="btn' + (Math.abs(state.rate - r) < 0.01 ? " active" : "") + '" data-rate="' + r + '">' + r + 'x</button>';
@@ -332,7 +619,7 @@
 
     if (!state.search.trim() && state.scene > 0 && SCENE_MAP[state.scene]) {
       var sc = SCENE_MAP[state.scene];
-      html += '<div class="scene-banner"><h2>第' + sc.id + '幕：' + esc(sc.title) + '</h2><p>' + esc(sc.desc) + ' · 显示 ' + list.length + ' / ' + sc.count + ' 句</p></div>';
+      html += '<div class="scene-banner"><h2>第' + sc.id + '幕：' + esc(sc.title) + '</h2><p>' + esc(sc.desc) + ' · 显示 ' + list.length + ' / ' + sc.count + ' 句' + (useLocalMedia() ? ' · 点台词或时间戳即可跳播原声' : '') + '</p></div>';
     } else {
       html += '<div class="scene-banner"><h2>' + (state.search.trim() ? '搜索结果' : '全片台词') + '</h2><p>共匹配 ' + list.length + ' 句</p></div>';
     }
@@ -363,18 +650,19 @@
           '<div class="line-head">' +
             '<div class="line-meta">' +
               '<span class="lid">#' + l.id + (state.search.trim() || state.scene === 0 ? ' · 第' + l.scene + '幕' : '') + '</span>' +
+              (l.t0 != null ? '<button type="button" class="ts-pill' + (l.tc === "i" ? " interp" : "") + ' speak-btn" data-id="' + l.id + '" title="跳到此句播放">⏱ ' + fmtTime(l.t0) + '</button>' : '') +
               '<span class="spk ' + spkClass(l.speaker) + '">' + esc(l.speaker) + '</span>' +
               (l.star ? '<span class="star-tag">⭐</span>' : '') +
             '</div>' +
             '<div class="line-actions">' +
-              '<button type="button" class="icon-btn speak-btn" data-id="' + l.id + '" title="朗读此句">🔊</button>' +
+              '<button type="button" class="icon-btn speak-btn" data-id="' + l.id + '" title="播放此句">🔊</button>' +
               '<button type="button" class="icon-btn loop-btn' + (l.id === state.loopId ? " on" : "") + '" data-id="' + l.id + '" title="单句循环跟读">🔁</button>' +
               '<button type="button" class="icon-btn check-btn' + (isM ? " on" : "") + '" data-id="' + l.id + '" title="标记已背诵">' + (isM ? "✓ 已背" : "○ 打卡") + '</button>' +
             '</div>' +
           '</div>' +
           (hideJp
             ? '<div class="masked" data-reveal="' + l.id + '">🙈 点击揭晓日文台词与假名</div>'
-            : '<div class="jp-txt">' + esc(l.jp) + '</div>' +
+            : '<div class="jp-txt speak-btn" data-id="' + l.id + '">' + esc(l.jp) + '</div>' +
               (hideYomi
                 ? '<div class="masked" data-reveal="' + l.id + '">👀 点击显示假名读音</div>'
                 : '<div class="yomi-txt">' + esc(l.yomi) + '</div>')) +
@@ -399,7 +687,7 @@
       html +=
         '<div class="ex-card">' +
           '<div class="ex-top">' +
-            '<span>第' + l.scene + '幕「' + esc(sc ? sc.title : "") + '」· ' + esc(l.speaker) + '（#' + l.id + '）</span>' +
+            '<span>第' + l.scene + '幕「' + esc(sc ? sc.title : "") + '」· ' + esc(l.speaker) + (l.t0 != null ? ' · ' + fmtTime(l.t0) : '') + '</span>' +
             '<button type="button" class="icon-btn speak-btn" data-id="' + l.id + '">🔊</button>' +
           '</div>' +
           '<div class="ex-jp">' + esc(l.jp) + '</div>' +
@@ -479,10 +767,67 @@
   }
 
   function bindEvents() {
+    // Local media file input
+    var fin = document.getElementById("media-file-input");
+    if (fin) {
+      fin.addEventListener("change", function () {
+        var f = fin.files && fin.files[0];
+        if (!f) return;
+        mountLocalMedia(f, f.name, f.type, false);
+        fin.value = "";
+      });
+    }
+
+    // Media dock controls (event delegation without destroying <video> on collapse/size!)
+    document.getElementById("media-dock").addEventListener("click", function (e) {
+      var btn = e.target.closest("button");
+      if (!btn) return;
+      if (btn.id === "m-remove") {
+        removeLocalMedia();
+      } else if (btn.id === "m-src-media") {
+        state.playSource = "media";
+        document.getElementById("m-src-media").classList.add("on");
+        document.getElementById("m-src-tts").classList.remove("on");
+        updatePlayUI();
+      } else if (btn.id === "m-src-tts") {
+        stopAll();
+        state.playSource = "tts";
+        document.getElementById("m-src-tts").classList.add("on");
+        document.getElementById("m-src-media").classList.remove("on");
+        updatePlayUI();
+      } else if (btn.id === "m-toggle-vis") {
+        state.videoCollapsed = !state.videoCollapsed;
+        var st = document.querySelector(".video-stage");
+        if (st) st.classList.toggle("collapsed", state.videoCollapsed);
+        btn.textContent = state.videoCollapsed ? "展开画面" : "收起画面";
+      } else if (btn.id === "m-toggle-size") {
+        state.videoLarge = !state.videoLarge;
+        var st2 = document.querySelector(".video-stage");
+        if (st2) st2.classList.toggle("large", state.videoLarge);
+        btn.textContent = state.videoLarge ? "小画面" : "大画面";
+      } else if (btn.id === "m-play-toggle" && mediaEl) {
+        if (mediaEl.paused) {
+          clearSegmentWatch();
+          mediaEl.playbackRate = state.rate;
+          var pr = mediaEl.play();
+          if (pr && pr.catch) pr.catch(function () {});
+        } else {
+          mediaEl.pause();
+        }
+      } else if (btn.hasAttribute("data-off")) {
+        var v = btn.getAttribute("data-off");
+        if (v === "reset") state.offset = 0;
+        else state.offset = Math.round((state.offset + parseFloat(v)) * 10) / 10;
+        localStorage.setItem("sa_time_offset", String(state.offset));
+        var ov = document.getElementById("m-off-val");
+        if (ov) ov.textContent = (state.offset >= 0 ? "+" : "") + state.offset.toFixed(1) + "s";
+      }
+    });
+
     document.getElementById("tabs").addEventListener("click", function (e) {
       var btn = e.target.closest(".tab");
       if (!btn) return;
-      stopSpeech();
+      stopAll();
       state.tab = btn.getAttribute("data-tab");
       state.search = "";
       renderAll();
@@ -492,9 +837,9 @@
       var t = e.target.closest("button");
       if (!t) return;
       if (t.id === "btn-prev" && state.scene > 1) {
-        stopSpeech(); state.scene--; renderAll();
+        stopAll(); state.scene--; renderAll();
       } else if (t.id === "btn-next" && state.scene > 0 && state.scene < DATA.scenes.length) {
-        stopSpeech(); state.scene++; renderAll();
+        stopAll(); state.scene++; renderAll();
       } else if (t.id === "btn-seq") {
         playSceneSequential();
       } else if (t.id === "btn-repeat") {
@@ -517,6 +862,7 @@
       } else if (t.hasAttribute("data-rate")) {
         state.rate = parseFloat(t.getAttribute("data-rate"));
         localStorage.setItem("sa_rate", String(state.rate));
+        if (mediaEl) mediaEl.playbackRate = state.rate;
         renderControls();
       } else if (t.hasAttribute("data-mask")) {
         state.maskMode = t.getAttribute("data-mask");
@@ -527,7 +873,7 @@
 
     document.getElementById("controls").addEventListener("change", function (e) {
       if (e.target && e.target.id === "scene-select") {
-        stopSpeech();
+        stopAll();
         state.scene = parseInt(e.target.value, 10);
         renderAll();
       }
@@ -596,7 +942,7 @@
     });
   }
 
-  fetch("data.json?v=19")
+  fetch("data.json?v=20")
     .then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
@@ -609,6 +955,12 @@
       document.getElementById("source-note").textContent = d.meta.source_note;
       bindEvents();
       renderAll();
+      // Auto-restore cached local audio/video if present in IndexedDB
+      loadMediaFromIdb().then(function (rec) {
+        if (rec && rec.blob) {
+          mountLocalMedia(rec.blob, rec.name, rec.type, true);
+        }
+      });
     })
     .catch(function (err) {
       document.getElementById("content").innerHTML =
