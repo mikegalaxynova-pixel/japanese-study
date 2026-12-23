@@ -10,37 +10,47 @@
 
   var state = {
     tab: "script",
-    scene: 1,
+    scene: parseInt(localStorage.getItem("sa_last_scene_v1") || "1", 10) || 1,
     search: "",
     starOnly: false,
     unmasteredOnly: false,
+    favOnly: false,
+    speaker: "",
     maskMode: "all",
     expandAll: false,
+    moreOpen: false,
     rate: parseFloat(localStorage.getItem("sa_rate") || "0.85"),
     repeat: localStorage.getItem("sa_read_repeat") === "1",
     readZh: localStorage.getItem("sa_read_zh") === "1",
     offset: parseFloat(localStorage.getItem("sa_time_offset") || "0") || 0,
+    shadowGap: localStorage.getItem("sa_shadow_gap_v1") || "1x",
+    loopCount: parseInt(localStorage.getItem("sa_loop_count_v1") || "0", 10) || 0,
+    fontSize: localStorage.getItem("sa_font_v1") || "md",
     mastered: loadMastered(),
+    fav: loadFav(),
     revealed: {},
+    clozeRevealed: {},
     expanded: {},
     bankExpanded: {},
     playingId: null,
     loopId: null,
+    loopLeft: 0,
     seqPlaying: false,
-    // Local media state
+    lastLineId: parseInt(localStorage.getItem("sa_last_line_v1") || "0", 10) || 0,
     mediaUrl: null,
     mediaName: "",
     mediaIsVideo: false,
     mediaCached: false,
     mediaHint: "",
-    playSource: "tts", // "media" | "tts"
+    playSource: "tts",
     videoCollapsed: false,
     videoLarge: false,
   };
 
-  var mediaEl = null; // active <video> or <audio> element
+  var mediaEl = null;
   var segmentTimer = null;
   var playToken = 0;
+  var gapTimer = null;
 
   function loadMastered() {
     try {
@@ -50,10 +60,63 @@
       return m;
     } catch (e) { return {}; }
   }
+  function loadFav() {
+    try {
+      var arr = JSON.parse(localStorage.getItem("sa_fav_v1") || "[]");
+      var m = {};
+      for (var i = 0; i < arr.length; i++) m[arr[i]] = true;
+      return m;
+    } catch (e) { return {}; }
+  }
   function saveMastered() {
     try {
       localStorage.setItem("sa_mastered_v1", JSON.stringify(Object.keys(state.mastered).map(Number)));
     } catch (e) {}
+  }
+  function saveFav() {
+    try {
+      localStorage.setItem("sa_fav_v1", JSON.stringify(Object.keys(state.fav).map(Number)));
+    } catch (e) {}
+  }
+  function saveLastPos(lid, scene) {
+    try {
+      if (lid) {
+        state.lastLineId = lid;
+        localStorage.setItem("sa_last_line_v1", String(lid));
+      }
+      if (scene != null) localStorage.setItem("sa_last_scene_v1", String(scene));
+    } catch (e) {}
+  }
+  function applyFont() {
+    document.documentElement.setAttribute("data-font", state.fontSize || "md");
+  }
+  function gapMsForLine(line) {
+    var mode = state.shadowGap;
+    if (!mode || mode === "off") return 240;
+    var dur = 0;
+    if (line && line.t0 != null && line.t1 != null) dur = Math.max(0.4, line.t1 - line.t0);
+    else if (line && line.jp) dur = Math.max(0.8, line.jp.length * 0.12);
+    if (mode === "1x") return Math.round(dur * 1000);
+    if (mode === "1.5x") return Math.round(dur * 1500);
+    if (mode === "2s") return 2000;
+    if (mode === "3s") return 3000;
+    return 240;
+  }
+  function uniqueSpeakers() {
+    var seen = {}, out = [];
+    for (var i = 0; i < DATA.lines.length; i++) {
+      var sp = DATA.lines[i].speaker;
+      if (!seen[sp]) { seen[sp] = true; out.push(sp); }
+    }
+    out.sort(function (a, b) {
+      var ca = 0, cb = 0, j;
+      for (j = 0; j < DATA.lines.length; j++) {
+        if (DATA.lines[j].speaker === a) ca++;
+        if (DATA.lines[j].speaker === b) cb++;
+      }
+      return cb - ca;
+    });
+    return out;
   }
 
   function esc(s) {
@@ -172,6 +235,7 @@
     clearMediaIdb();
     renderMediaDock();
     renderControls();
+    renderBottomBar();
   }
 
   function renderMediaDock() {
@@ -210,15 +274,22 @@
               '<span class="audio-time" id="m-time">00:00 / 2:04:32</span>' +
               '<audio id="media-el" preload="metadata" src="' + state.mediaUrl + '"></audio>' +
             '</div>') +
+        '<div class="media-nav">' +
+          '<button type="button" class="mbtn" id="m-prev" title="上一句">⏮</button>' +
+          '<button type="button" class="mbtn primary" id="m-replay" title="重播">↺ 重播</button>' +
+          '<button type="button" class="mbtn" id="m-next" title="下一句">⏭</button>' +
+          '<button type="button" class="mbtn' + (state.loopId ? " on" : "") + '" id="m-loop" title="循环">🔁</button>' +
+        '</div>' +
         '<div class="media-subrow">' +
           '<span class="media-now" id="m-now">' + esc(nowLine) + '</span>' +
-          '<div class="offset-grp">' +
-            '<span>微调:</span>' +
+          '<div class="offset-grp" role="group" aria-label="时间轴微调">' +
+            '<span class="off-lbl">微调</span>' +
             '<button type="button" class="mbtn" data-off="-0.5">-0.5s</button>' +
             '<button type="button" class="mbtn" data-off="-0.1">-0.1s</button>' +
-            '<button type="button" class="mbtn" data-off="reset" id="m-off-val">' + offStr + '</button>' +
+            '<span class="off-val" id="m-off-val">' + offStr + '</span>' +
             '<button type="button" class="mbtn" data-off="0.1">+0.1s</button>' +
             '<button type="button" class="mbtn" data-off="0.5">+0.5s</button>' +
+            '<button type="button" class="mbtn" data-off="reset" title="偏移归零">归零</button>' +
           '</div>' +
         '</div>' +
       '</div>';
@@ -249,6 +320,7 @@
   function syncAudioBarBtn() {
     var b = document.getElementById("m-play-toggle");
     if (b && mediaEl) b.textContent = mediaEl.paused ? "▶ 播放" : "⏸ 暂停";
+    syncBottomPlayBtn();
   }
   function syncAudioTime() {
     if (!mediaEl) return;
@@ -265,16 +337,72 @@
   // ---- Stop / Speech / Media playback ----
   function clearSegmentWatch() {
     if (segmentTimer) { clearInterval(segmentTimer); segmentTimer = null; }
+    if (gapTimer) { clearTimeout(gapTimer); gapTimer = null; }
   }
   function stopAll() {
     playToken++;
     clearSegmentWatch();
     state.playingId = null;
     state.loopId = null;
+    state.loopLeft = 0;
     state.seqPlaying = false;
     try { window.speechSynthesis && window.speechSynthesis.cancel(); } catch (e) {}
     try { if (mediaEl && !mediaEl.paused) mediaEl.pause(); } catch (e) {}
     updatePlayUI();
+    syncBottomPlayBtn();
+  }
+  function afterPlayGap(line, token, thenFn) {
+    var ms = gapMsForLine(line);
+    if (ms <= 0) { thenFn(); return; }
+    gapTimer = setTimeout(function () {
+      gapTimer = null;
+      if (token === playToken) thenFn();
+    }, ms);
+  }
+  function scrollToLine(lid) {
+    var el = document.getElementById("line-" + lid);
+    if (!el) return;
+    try { el.scrollIntoView({ behavior: "smooth", block: "center" }); }
+    catch (e) { el.scrollIntoView(true); }
+  }
+  function currentNavIndex() {
+    var list = getVisibleLines();
+    var cur = state.playingId || state.lastLineId;
+    var idx = -1;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === cur) { idx = i; break; }
+    }
+    return { list: list, idx: idx };
+  }
+  function navPrev() {
+    var n = currentNavIndex();
+    if (!n.list.length) return;
+    var i = n.idx <= 0 ? 0 : n.idx - 1;
+    playLine(n.list[i].id, false);
+  }
+  function navNext() {
+    var n = currentNavIndex();
+    if (!n.list.length) return;
+    var i = 0;
+    if (n.idx >= 0 && n.idx < n.list.length - 1) i = n.idx + 1;
+    else if (n.idx < 0) i = 0;
+    else i = n.list.length - 1;
+    playLine(n.list[i].id, false);
+  }
+  function navReplay() {
+    var id = state.playingId || state.lastLineId;
+    if (id) playLine(id, false);
+  }
+  function navTogglePlay() {
+    if (state.seqPlaying || state.playingId) stopAll();
+    else if (state.lastLineId) playLine(state.lastLineId, false);
+    else playSceneSequential();
+  }
+  function syncBottomPlayBtn() {
+    var b = document.getElementById("bb-play");
+    if (!b) return;
+    var playing = !!(state.seqPlaying || state.playingId || (mediaEl && !mediaEl.paused));
+    b.textContent = playing ? "⏸" : "▶";
   }
 
   function pickVoice(langPrefix) {
@@ -393,13 +521,23 @@
     var token = playToken;
     state.playingId = lid;
     state.loopId = loop ? lid : null;
+    state.loopLeft = loop ? (state.loopCount > 0 ? state.loopCount : -1) : 0;
+    saveLastPos(lid, line.scene);
     updatePlayUI();
+    scrollToLine(lid);
     function run() {
       if (token !== playToken) return;
       playLineOncePair(line, token, function () {
         if (token !== playToken) return;
         if (state.loopId === lid) {
-          setTimeout(run, 320);
+          if (state.loopLeft > 0) state.loopLeft--;
+          if (state.loopLeft === 0) {
+            state.playingId = null;
+            state.loopId = null;
+            updatePlayUI();
+            return;
+          }
+          afterPlayGap(line, token, run);
         } else {
           state.playingId = null;
           updatePlayUI();
@@ -433,7 +571,7 @@
     step();
   }
 
-  function playSceneSequential() {
+  function playSceneSequential(fromId) {
     if (state.seqPlaying) {
       stopAll();
       return;
@@ -444,6 +582,11 @@
     var token = playToken;
     state.seqPlaying = true;
     var idx = 0;
+    if (fromId) {
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === fromId) { idx = i; break; }
+      }
+    }
     function next() {
       if (token !== playToken) return;
       if (idx >= list.length) {
@@ -452,11 +595,11 @@
       }
       var line = list[idx++];
       state.playingId = line.id;
+      saveLastPos(line.id, line.scene);
       updatePlayUI();
-      var el = document.getElementById("line-" + line.id);
-      if (el) el.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      scrollToLine(line.id);
       playLineOncePair(line, token, function () {
-        setTimeout(next, 240);
+        afterPlayGap(line, token, next);
       });
     }
     next();
@@ -465,7 +608,7 @@
   function updatePlayUI() {
     var seqBtn = document.getElementById("btn-seq");
     if (seqBtn) {
-      seqBtn.textContent = state.seqPlaying ? "⏹ 停止连播" : (useLocalMedia() ? "▶ 连播原声" : "▶ 连播本幕");
+      seqBtn.textContent = state.seqPlaying ? "⏹ 停止" : (useLocalMedia() ? "▶ 连播原声" : "▶ 连播本幕");
       seqBtn.className = "btn " + (state.seqPlaying ? "danger" : "primary");
     }
     var cards = document.querySelectorAll(".line-card");
@@ -474,6 +617,16 @@
       cards[i].classList.toggle("playing", id === state.playingId);
       var lbtn = cards[i].querySelector(".loop-btn");
       if (lbtn) lbtn.classList.toggle("on", id === state.loopId);
+      var fbtn = cards[i].querySelector(".fav-btn");
+      if (fbtn) fbtn.classList.toggle("on", !!state.fav[id]);
+    }
+    var mloop = document.getElementById("m-loop");
+    if (mloop) mloop.classList.toggle("on", !!state.loopId);
+    var bloop = document.getElementById("bb-loop");
+    if (bloop) bloop.classList.toggle("on", !!state.loopId);
+    syncBottomPlayBtn();
+    if (state.playingId && LINE_MAP[state.playingId]) {
+      setNowText("#" + state.playingId + " " + LINE_MAP[state.playingId].jp);
     }
   }
 
@@ -486,6 +639,8 @@
       if (!q && state.scene !== 0 && l.scene !== state.scene) continue;
       if (state.starOnly && !l.star) continue;
       if (state.unmasteredOnly && state.mastered[l.id]) continue;
+      if (state.favOnly && !state.fav[l.id]) continue;
+      if (state.speaker && l.speaker !== state.speaker) continue;
       if (q) {
         var hay = (l.jp + " " + l.yomi + " " + l.zh + " " + l.speaker).toLowerCase();
         if (hay.indexOf(q) === -1) continue;
@@ -519,58 +674,137 @@
         opts += '<option value="' + s.id + '"' + (state.scene === s.id ? " selected" : "") + '>第' + s.id + '幕：' + esc(s.title) + '（' + s.count + '句）</option>';
       }
       var totalM = Object.keys(state.mastered).length;
+      var totalF = Object.keys(state.fav).length;
       var scLines = state.scene === 0 ? DATA.lines : DATA.lines.filter(function (x) { return x.scene === state.scene; });
       var scM = scLines.filter(function (x) { return state.mastered[x.id]; }).length;
       var pct = scLines.length ? Math.round((scM / scLines.length) * 100) : 0;
-
+      var spkOpts = '<option value="">全部角色</option>';
+      var speakers = uniqueSpeakers();
+      for (var si = 0; si < speakers.length; si++) {
+        var sp = speakers[si];
+        var cnt = 0;
+        for (var ci = 0; ci < DATA.lines.length; ci++) if (DATA.lines[ci].speaker === sp) cnt++;
+        spkOpts += '<option value="' + esc(sp) + '"' + (state.speaker === sp ? " selected" : "") + '>' + esc(sp) + '（' + cnt + '）</option>';
+      }
+      var resumeBanner = "";
+      if (state.lastLineId && LINE_MAP[state.lastLineId]) {
+        var ll = LINE_MAP[state.lastLineId];
+        resumeBanner =
+          '<div class="resume-bar">' +
+            '<span>上次学到 <strong>#' + ll.id + '</strong> 第' + ll.scene + '幕 · ' + esc(ll.speaker) + '</span>' +
+            '<button type="button" class="btn primary" id="btn-resume">▶ 继续</button>' +
+          '</div>';
+      }
       el.innerHTML =
-        '<div class="row">' +
-          '<button type="button" class="btn" id="btn-prev"' + (state.scene <= 1 ? " disabled" : "") + '>◀ 上一幕</button>' +
+        resumeBanner +
+        '<div class="row primary-row">' +
+          '<button type="button" class="btn" id="btn-prev"' + (state.scene <= 1 ? " disabled" : "") + '>◀ 上幕</button>' +
           '<select class="scene-select" id="scene-select" aria-label="选择幕次">' + opts + '</select>' +
-          '<button type="button" class="btn" id="btn-next"' + (state.scene === 0 || state.scene >= DATA.scenes.length ? " disabled" : "") + '>下一幕 ▶</button>' +
+          '<button type="button" class="btn" id="btn-next"' + (state.scene === 0 || state.scene >= DATA.scenes.length ? " disabled" : "") + '>下幕 ▶</button>' +
         '</div>' +
-        '<div class="row">' +
-          '<button type="button" class="btn ' + (state.seqPlaying ? "danger" : "primary") + '" id="btn-seq">' + (state.seqPlaying ? "⏹ 停止连播" : (useLocalMedia() ? "▶ 连播原声" : "▶ 连播本幕")) + '</button>' +
-          '<div class="chip-group"><span class="chip-lbl">语速</span>' +
-            [0.7, 0.85, 1.0].map(function (r) {
-              return '<button type="button" class="btn' + (Math.abs(state.rate - r) < 0.01 ? " active" : "") + '" data-rate="' + r + '">' + r + 'x</button>';
-            }).join("") +
-          '</div>' +
-          '<button type="button" class="btn' + (state.repeat ? " active" : "") + '" id="btn-repeat">🔁 读两遍</button>' +
-          '<button type="button" class="btn' + (state.readZh ? " active" : "") + '" id="btn-readzh">🇨🇳 读中文</button>' +
-        '</div>' +
-        '<div class="row">' +
-          '<div class="chip-group"><span class="chip-lbl">背诵遮挡</span>' +
-            [
-              ["all", "全部显示"],
-              ["hide-jp", "隐藏日文"],
-              ["hide-zh", "隐藏中文"],
-              ["hide-yomi", "隐藏假名"],
-            ].map(function (m) {
+        '<div class="row primary-row">' +
+          '<button type="button" class="btn ' + (state.seqPlaying ? "danger" : "primary") + '" id="btn-seq">' + (state.seqPlaying ? "⏹ 停止" : (useLocalMedia() ? "▶ 连播原声" : "▶ 连播本幕")) + '</button>' +
+          '<div class="chip-group"><span class="chip-lbl">遮挡</span>' +
+            [["all","全显"],["hide-jp","藏日文"],["hide-zh","藏中文"],["hide-yomi","藏假名"],["dictation","听写"],["cloze","填空"]].map(function (m) {
               return '<button type="button" class="btn' + (state.maskMode === m[0] ? " active" : "") + '" data-mask="' + m[0] + '">' + m[1] + '</button>';
             }).join("") +
           '</div>' +
         '</div>' +
-        '<div class="row">' +
-          '<input type="search" class="search-input" id="search-input" placeholder="搜全片台词（日文 / 假名 / 中文 / 角色）..." value="' + esc(state.search) + '">' +
-          '<button type="button" class="btn' + (state.starOnly ? " star-on" : "") + '" id="btn-star">⭐ 重点句 (' + DATA.meta.star_count + ')</button>' +
-          '<button type="button" class="btn' + (state.unmasteredOnly ? " active" : "") + '" id="btn-unmastered">只看未背</button>' +
-          '<button type="button" class="btn" id="btn-expand-all">' + (state.expandAll ? "收起全部解析" : "展开全部解析") + '</button>' +
+        '<div class="row primary-row">' +
+          '<input type="search" class="search-input" id="search-input" placeholder="搜日文 / 假名 / 中文 / 角色…" value="' + esc(state.search) + '">' +
+          '<button type="button" class="btn' + (state.starOnly ? " star-on" : "") + '" id="btn-star">⭐</button>' +
+          '<button type="button" class="btn' + (state.favOnly ? " active" : "") + '" id="btn-favonly">★收藏</button>' +
+          '<button type="button" class="btn more-toggle' + (state.moreOpen ? " active" : "") + '" id="btn-more">' + (state.moreOpen ? "收起▲" : "更多▼") + '</button>' +
         '</div>' +
+        (state.moreOpen
+          ? '<div class="more-panel">' +
+              '<div class="row">' +
+                '<div class="chip-group"><span class="chip-lbl">语速</span>' +
+                  [0.7, 0.85, 1.0].map(function (r) {
+                    return '<button type="button" class="btn' + (Math.abs(state.rate - r) < 0.01 ? " active" : "") + '" data-rate="' + r + '">' + r + 'x</button>';
+                  }).join("") +
+                '</div>' +
+                '<button type="button" class="btn' + (state.repeat ? " active" : "") + '" id="btn-repeat">🔁 读两遍</button>' +
+                '<button type="button" class="btn' + (state.readZh ? " active" : "") + '" id="btn-readzh">🇨🇳 读中文</button>' +
+              '</div>' +
+              '<div class="row">' +
+                '<div class="chip-group"><span class="chip-lbl">跟读停顿</span>' +
+                  [["off","无"],["1x","1×句长"],["1.5x","1.5×"],["2s","2秒"],["3s","3秒"]].map(function (g) {
+                    return '<button type="button" class="btn' + (state.shadowGap === g[0] ? " active" : "") + '" data-gap="' + g[0] + '">' + g[1] + '</button>';
+                  }).join("") +
+                '</div>' +
+              '</div>' +
+              '<div class="row">' +
+                '<div class="chip-group"><span class="chip-lbl">循环</span>' +
+                  [[0,"无限"],[1,"1次"],[3,"3次"],[5,"5次"]].map(function (g) {
+                    return '<button type="button" class="btn' + (state.loopCount === g[0] ? " active" : "") + '" data-loops="' + g[0] + '">' + g[1] + '</button>';
+                  }).join("") +
+                '</div>' +
+                '<div class="chip-group"><span class="chip-lbl">字号</span>' +
+                  [["sm","小"],["md","中"],["lg","大"]].map(function (g) {
+                    return '<button type="button" class="btn' + (state.fontSize === g[0] ? " active" : "") + '" data-font="' + g[0] + '">' + g[1] + '</button>';
+                  }).join("") +
+                '</div>' +
+              '</div>' +
+              '<div class="row">' +
+                '<select class="scene-select" id="speaker-select" aria-label="角色筛选">' + spkOpts + '</select>' +
+                '<button type="button" class="btn' + (state.unmasteredOnly ? " active" : "") + '" id="btn-unmastered">只看未背</button>' +
+                '<button type="button" class="btn" id="btn-expand-all">' + (state.expandAll ? "收起解析" : "展开解析") + '</button>' +
+              '</div>' +
+              '<div class="row">' +
+                '<button type="button" class="btn" id="btn-export">导出进度</button>' +
+                '<label class="btn import-prog" for="progress-file-input">导入进度</label>' +
+                '<input type="file" id="progress-file-input" accept="application/json,.json,.txt" hidden>' +
+              '</div>' +
+            '</div>'
+          : '') +
         '<div class="prog-wrap">' +
-          '<span>当前进度：已背 <strong>' + scM + ' / ' + scLines.length + '</strong> 句（' + pct + '%）</span>' +
-          '<span>全片总计：<strong>' + totalM + ' / ' + DATA.meta.line_count + '</strong> 句</span>' +
+          '<span>已背 <strong>' + scM + '/' + scLines.length + '</strong>（' + pct + '%）· 收藏 <strong>' + totalF + '</strong> · 全片 <strong>' + totalM + '/' + DATA.meta.line_count + '</strong></span>' +
           '<div class="prog-bar"><div class="prog-fill" style="width:' + pct + '%"></div></div>' +
         '</div>';
     } else {
       el.innerHTML =
         '<div class="row">' +
-          '<input type="search" class="search-input" id="search-input" placeholder="搜索日文 / 假名 / 中文释义..." value="' + esc(state.search) + '">' +
-          '<button type="button" class="btn' + (state.starOnly ? " star-on" : "") + '" id="btn-star">⭐ 只看重点</button>' +
+          '<input type="search" class="search-input" id="search-input" placeholder="搜索日文 / 假名 / 中文释义…" value="' + esc(state.search) + '">' +
+          '<button type="button" class="btn' + (state.starOnly ? " star-on" : "") + '" id="btn-star">⭐ 重点</button>' +
           '<button type="button" class="btn' + (state.readZh ? " active" : "") + '" id="btn-readzh">🇨🇳 读中文</button>' +
           '<button type="button" class="btn" id="btn-expand-all">' + (state.expandAll ? "全部收起" : "全部展开") + '</button>' +
         '</div>';
     }
+  }
+
+  function buildClozeHtml(line) {
+    var jp = line.jp;
+    var candidates = [];
+    var i, j, v, w, surf;
+    for (i = 0; i < line.v.length; i++) {
+      v = DATA.verbs[line.v[i]];
+      if (v && v.w && jp.indexOf(v.w) !== -1) candidates.push({ surface: v.w, tip: v.zh });
+    }
+    for (j = 0; j < line.w.length; j++) {
+      w = DATA.words[line.w[j]];
+      if (!w) continue;
+      surf = String(w.w).replace(/（[^）]*）/g, "").split("・")[0].trim();
+      if (surf && jp.indexOf(surf) !== -1) candidates.push({ surface: surf, tip: w.zh });
+    }
+    candidates.sort(function (a, b) { return b.surface.length - a.surface.length; });
+    var pick = null;
+    for (i = 0; i < candidates.length; i++) {
+      if (jp.indexOf(candidates[i].surface) !== -1) { pick = candidates[i]; break; }
+    }
+    var revealed = !!state.clozeRevealed[line.id];
+    if (!pick) {
+      return revealed
+        ? esc(jp)
+        : '<button type="button" class="masked" data-reveal="' + line.id + '">🙈 点击核对原句</button>';
+    }
+    var idx = jp.indexOf(pick.surface);
+    var before = esc(jp.slice(0, idx));
+    var after = esc(jp.slice(idx + pick.surface.length));
+    var mid = revealed
+      ? '<mark class="cloze-ans">' + esc(pick.surface) + '</mark>'
+      : '<button type="button" class="cloze-blank" data-cloze="' + line.id + '" title="提示：' + esc(pick.tip) + '">（　）</button>';
+    return before + mid + after;
   }
 
   function renderInlineNotes(line) {
@@ -579,7 +813,7 @@
       var v = DATA.verbs[line.v[i]];
       parts.push(
         '<div class="mini-item">' +
-          '<div class="mini-head"><span class="mini-w">' + esc(v.w) + '</span><span class="mini-yomi">' + esc(v.yomi) + '</span><span class="mini-pos">' + esc(v.pos) + '</span></div>' +
+          '<div class="mini-head"><button type="button" class="link-bank" data-goto-bank="verbs" data-goto-id="' + esc(v.id) + '"><span class="mini-w">' + esc(v.w) + '</span></button><span class="mini-yomi">' + esc(v.yomi) + '</span><span class="mini-pos">' + esc(v.pos) + '</span></div>' +
           '<div class="mini-zh">' + esc(v.zh) + '</div>' +
           '<div class="mini-detail">变形：' + esc(v.forms) + '</div>' +
           (v.jita ? '<div class="mini-detail">自他：' + esc(v.jita) + '</div>' : '') +
@@ -591,7 +825,7 @@
       var w = DATA.words[line.w[j]];
       parts.push(
         '<div class="mini-item word">' +
-          '<div class="mini-head"><span class="mini-w">' + esc(w.w) + (w.en ? ' (' + esc(w.en) + ')' : '') + '</span><span class="mini-yomi">' + esc(w.yomi) + '</span><span class="mini-pos">' + esc(w.pos) + '</span></div>' +
+          '<div class="mini-head"><button type="button" class="link-bank" data-goto-bank="words" data-goto-id="' + esc(w.id) + '"><span class="mini-w">' + esc(w.w) + (w.en ? ' (' + esc(w.en) + ')' : '') + '</span></button><span class="mini-yomi">' + esc(w.yomi) + '</span><span class="mini-pos">' + esc(w.pos) + '</span></div>' +
           '<div class="mini-zh">' + esc(w.zh) + '</div>' +
           (w.confuse ? '<div class="mini-warn">💡 ' + esc(w.confuse) + '</div>' : '') +
         '</div>'
@@ -601,7 +835,7 @@
       var g = DATA.grammar[line.g[k]];
       parts.push(
         '<div class="mini-item gram">' +
-          '<div class="mini-head"><span class="mini-w">' + esc(g.p) + '</span><span class="mini-pos">' + esc(g.level) + '</span></div>' +
+          '<div class="mini-head"><button type="button" class="link-bank" data-goto-bank="grammar" data-goto-id="' + esc(g.id) + '"><span class="mini-w">' + esc(g.p) + '</span></button><span class="mini-pos">' + esc(g.level) + '</span></div>' +
           '<div class="mini-zh">' + esc(g.zh) + '</div>' +
           '<div class="mini-detail">接续：' + esc(g.conn) + '</div>' +
           '<div class="mini-detail">口语：' + esc(g.spoken) + '</div>' +
@@ -617,11 +851,11 @@
     var list = getVisibleLines();
     var html = "";
 
-    if (!state.search.trim() && state.scene > 0 && SCENE_MAP[state.scene]) {
+    if (!state.search.trim() && !state.speaker && state.scene > 0 && SCENE_MAP[state.scene]) {
       var sc = SCENE_MAP[state.scene];
-      html += '<div class="scene-banner"><h2>第' + sc.id + '幕：' + esc(sc.title) + '</h2><p>' + esc(sc.desc) + ' · 显示 ' + list.length + ' / ' + sc.count + ' 句' + (useLocalMedia() ? ' · 点台词或时间戳即可跳播原声' : '') + '</p></div>';
+      html += '<div class="scene-banner"><h2>第' + sc.id + '幕：' + esc(sc.title) + '</h2><p class="scene-desc">' + esc(sc.desc) + '</p><p class="scene-meta">显示 ' + list.length + ' / ' + sc.count + ' 句' + (useLocalMedia() ? ' · 点台词跳播原声' : '') + (state.shadowGap !== "off" ? ' · 跟读停顿 ' + state.shadowGap : '') + '</p></div>';
     } else {
-      html += '<div class="scene-banner"><h2>' + (state.search.trim() ? '搜索结果' : '全片台词') + '</h2><p>共匹配 ' + list.length + ' 句</p></div>';
+      html += '<div class="scene-banner"><h2>' + (state.search.trim() ? '搜索结果' : (state.speaker ? '角色：' + esc(state.speaker) : '全片台词')) + '</h2><p>共匹配 ' + list.length + ' 句</p></div>';
     }
 
     if (!list.length) {
@@ -632,34 +866,31 @@
     for (var i = 0; i < list.length; i++) {
       var l = list[i];
       var isM = !!state.mastered[l.id];
+      var isF = !!state.fav[l.id];
       var isRev = !!state.revealed[l.id];
       var isExp = state.expandAll || !!state.expanded[l.id];
       var hasNotes = l.v.length + l.w.length + l.g.length > 0;
-
-      var hideJp = state.maskMode === "hide-jp" && !isRev;
-      var hideZh = state.maskMode === "hide-zh" && !isRev;
-      var hideYomi = (state.maskMode === "hide-yomi" || state.maskMode === "hide-jp") && !isRev;
+      var dictation = state.maskMode === "dictation" && !isRev;
+      var hideJp = (state.maskMode === "hide-jp" || dictation) && !isRev;
+      var hideZh = (state.maskMode === "hide-zh" || dictation) && !isRev;
+      var hideYomi = (state.maskMode === "hide-yomi" || state.maskMode === "hide-jp" || dictation) && !isRev;
 
       var noteCounts = [];
       if (l.v.length) noteCounts.push("动词 " + l.v.length);
       if (l.w.length) noteCounts.push("单词 " + l.w.length);
       if (l.g.length) noteCounts.push("语法 " + l.g.length);
 
-      html +=
-        '<article class="line-card' + (isM ? " mastered" : "") + (l.id === state.playingId ? " playing" : "") + '" id="line-' + l.id + '" data-id="' + l.id + '">' +
-          '<div class="line-head">' +
-            '<div class="line-meta">' +
-              '<span class="lid">#' + l.id + (state.search.trim() || state.scene === 0 ? ' · 第' + l.scene + '幕' : '') + '</span>' +
-              (l.t0 != null ? '<button type="button" class="ts-pill' + (l.tc === "i" ? " interp" : "") + ' speak-btn" data-id="' + l.id + '" title="跳到此句播放">⏱ ' + fmtTime(l.t0) + '</button>' : '') +
-              '<span class="spk ' + spkClass(l.speaker) + '">' + esc(l.speaker) + '</span>' +
-              (l.star ? '<span class="star-tag">⭐</span>' : '') +
-            '</div>' +
-            '<div class="line-actions">' +
-              '<button type="button" class="icon-btn speak-btn" data-id="' + l.id + '" title="播放此句">🔊</button>' +
-              '<button type="button" class="icon-btn loop-btn' + (l.id === state.loopId ? " on" : "") + '" data-id="' + l.id + '" title="单句循环跟读">🔁</button>' +
-              '<button type="button" class="icon-btn check-btn' + (isM ? " on" : "") + '" data-id="' + l.id + '" title="标记已背诵">' + (isM ? "✓ 已背" : "○ 打卡") + '</button>' +
-            '</div>' +
-          '</div>' +
+      var bodyHtml = "";
+      if (dictation) {
+        bodyHtml = '<div class="masked" data-reveal="' + l.id + '">🎧 听写：先听原声，再点此核对</div>';
+      } else if (state.maskMode === "cloze") {
+        bodyHtml =
+          '<div class="jp-txt cloze-line">' + buildClozeHtml(l) + '</div>' +
+          (state.clozeRevealed[l.id] || isRev
+            ? '<div class="yomi-txt">' + esc(l.yomi) + '</div><div class="zh-txt">' + esc(l.zh) + '</div>'
+            : '<div class="zh-txt muted-hint">答案来自原句；点（　）或听写区核对</div>');
+      } else {
+        bodyHtml =
           (hideJp
             ? '<div class="masked" data-reveal="' + l.id + '">🙈 点击揭晓日文台词与假名</div>'
             : '<div class="jp-txt speak-btn" data-id="' + l.id + '">' + esc(l.jp) + '</div>' +
@@ -668,9 +899,28 @@
                 : '<div class="yomi-txt">' + esc(l.yomi) + '</div>')) +
           (hideZh
             ? '<div class="masked" data-reveal="' + l.id + '">🙈 点击揭晓中文翻译</div>'
-            : '<div class="zh-txt">' + esc(l.zh) + '</div>') +
+            : '<div class="zh-txt">' + esc(l.zh) + '</div>');
+      }
+
+      html +=
+        '<article class="line-card' + (isM ? " mastered" : "") + (isF ? " faved" : "") + (l.id === state.playingId ? " playing" : "") + '" id="line-' + l.id + '" data-id="' + l.id + '">' +
+          '<div class="line-head">' +
+            '<div class="line-meta">' +
+              '<span class="lid">#' + l.id + (state.search.trim() || state.scene === 0 || state.speaker ? ' · 第' + l.scene + '幕' : '') + '</span>' +
+              (l.t0 != null ? '<button type="button" class="ts-pill' + (l.tc === "i" ? " interp" : "") + ' speak-btn" data-id="' + l.id + '" title="跳到此句播放">⏱ ' + fmtTime(l.t0) + '</button>' : '') +
+              '<span class="spk ' + spkClass(l.speaker) + '">' + esc(l.speaker) + '</span>' +
+              (l.star ? '<span class="star-tag">⭐</span>' : '') +
+            '</div>' +
+            '<div class="line-actions">' +
+              '<button type="button" class="icon-btn speak-btn" data-id="' + l.id + '" title="播放">🔊</button>' +
+              '<button type="button" class="icon-btn loop-btn' + (l.id === state.loopId ? " on" : "") + '" data-id="' + l.id + '" title="循环">🔁</button>' +
+              '<button type="button" class="icon-btn fav-btn' + (isF ? " on" : "") + '" data-id="' + l.id + '" title="收藏难点">' + (isF ? "★" : "☆") + '</button>' +
+              '<button type="button" class="icon-btn check-btn' + (isM ? " on" : "") + '" data-id="' + l.id + '" title="已背">' + (isM ? "✓" : "○") + '</button>' +
+            '</div>' +
+          '</div>' +
+          bodyHtml +
           (hasNotes
-            ? '<button type="button" class="note-toggle" data-exp="' + l.id + '"><span>📚 ' + (isExp ? "收起" : "展开") + '词汇与语法解析（' + noteCounts.join(" · ") + '）</span><span>' + (isExp ? "▲" : "▼") + '</span></button>' +
+            ? '<button type="button" class="note-toggle" data-exp="' + l.id + '"><span>📚 ' + (isExp ? "收起" : "展开") + '解析（' + noteCounts.join(" · ") + '）</span><span>' + (isExp ? "▲" : "▼") + '</span></button>' +
               (isExp ? renderInlineNotes(l) : "")
             : "") +
         '</article>';
@@ -687,7 +937,7 @@
       html +=
         '<div class="ex-card">' +
           '<div class="ex-top">' +
-            '<span>第' + l.scene + '幕「' + esc(sc ? sc.title : "") + '」· ' + esc(l.speaker) + (l.t0 != null ? ' · ' + fmtTime(l.t0) : '') + '</span>' +
+            '<button type="button" class="link-line" data-goto-line="' + l.id + '">第' + l.scene + '幕「' + esc(sc ? sc.title : "") + '」· ' + esc(l.speaker) + (l.t0 != null ? ' · ' + fmtTime(l.t0) : '') + '</button>' +
             '<button type="button" class="icon-btn speak-btn" data-id="' + l.id + '">🔊</button>' +
           '</div>' +
           '<div class="ex-jp">' + esc(l.jp) + '</div>' +
@@ -705,7 +955,7 @@
     var list = arr.filter(function (item) {
       if (state.starOnly && !item.star) return false;
       if (!q) return true;
-      var hay = ((item.w || item.p) + " " + item.yomi + " " + item.zh + " " + (item.en || "") + " " + (item.conn || "")).toLowerCase();
+      var hay = ((item.w || item.p) + " " + item.yomi + " " + item.zh + " " + (item.en || "") + " " + (item.conn || "") + " " + (item.spoken || "")).toLowerCase();
       return hay.indexOf(q) !== -1;
     });
 
@@ -726,7 +976,7 @@
       var badge = kind === "grammar" ? x.level : x.pos;
 
       html +=
-        '<div class="bank-card">' +
+        '<div class="bank-card" id="bank-' + esc(x.id) + '">' +
           '<div class="bank-summary" data-bank="' + key + '">' +
             '<div class="bank-left">' +
               '<div class="bank-title">' + (x.star ? "⭐ " : "") + esc(title) + ' <span class="mini-yomi">' + esc(x.yomi) + '</span> <span class="mini-pos">' + esc(badge) + '</span></div>' +
@@ -759,11 +1009,116 @@
     content.innerHTML = html;
   }
 
+  function renderBottomBar() {
+    var bar = document.getElementById("bottom-bar");
+    if (!bar) return;
+    if (state.tab !== "script") {
+      bar.hidden = true;
+      document.body.classList.remove("has-bottom-bar");
+      return;
+    }
+    bar.hidden = false;
+    document.body.classList.add("has-bottom-bar");
+    var lid = state.playingId || state.lastLineId;
+    bar.innerHTML =
+      '<button type="button" class="bb-btn" id="bb-prev" aria-label="上一句">⏮</button>' +
+      '<button type="button" class="bb-btn main" id="bb-play" aria-label="播放暂停">▶</button>' +
+      '<button type="button" class="bb-btn" id="bb-next" aria-label="下一句">⏭</button>' +
+      '<button type="button" class="bb-btn' + (state.loopId ? " on" : "") + '" id="bb-loop" aria-label="循环">🔁</button>' +
+      '<span class="bb-now">' + (lid ? "#" + lid : "—") + '</span>';
+    syncBottomPlayBtn();
+  }
+
+  function exportProgress() {
+    var payload = {
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      mastered: Object.keys(state.mastered).map(Number).sort(function (a, b) { return a - b; }),
+      fav: Object.keys(state.fav).map(Number).sort(function (a, b) { return a - b; }),
+      lastLineId: state.lastLineId,
+      lastScene: state.scene,
+      settings: {
+        rate: state.rate, repeat: state.repeat, readZh: state.readZh, offset: state.offset,
+        shadowGap: state.shadowGap, loopCount: state.loopCount, fontSize: state.fontSize
+      }
+    };
+    var blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "spirited_away_progress.json";
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+  }
+
+  function importProgress(file) {
+    var reader = new FileReader();
+    reader.onload = function () {
+      try {
+        var data = JSON.parse(String(reader.result));
+        if (data.mastered && Array.isArray(data.mastered)) {
+          state.mastered = {};
+          for (var i = 0; i < data.mastered.length; i++) state.mastered[data.mastered[i]] = true;
+          saveMastered();
+        }
+        if (data.fav && Array.isArray(data.fav)) {
+          state.fav = {};
+          for (var j = 0; j < data.fav.length; j++) state.fav[data.fav[j]] = true;
+          saveFav();
+        }
+        if (data.lastLineId) saveLastPos(data.lastLineId, data.lastScene);
+        if (data.settings) {
+          var s = data.settings;
+          if (s.rate != null) { state.rate = s.rate; localStorage.setItem("sa_rate", String(state.rate)); }
+          if (s.repeat != null) { state.repeat = !!s.repeat; localStorage.setItem("sa_read_repeat", state.repeat ? "1" : "0"); }
+          if (s.readZh != null) { state.readZh = !!s.readZh; localStorage.setItem("sa_read_zh", state.readZh ? "1" : "0"); }
+          if (s.offset != null) { state.offset = s.offset; localStorage.setItem("sa_time_offset", String(state.offset)); }
+          if (s.shadowGap) { state.shadowGap = s.shadowGap; localStorage.setItem("sa_shadow_gap_v1", state.shadowGap); }
+          if (s.loopCount != null) { state.loopCount = s.loopCount; localStorage.setItem("sa_loop_count_v1", String(state.loopCount)); }
+          if (s.fontSize) { state.fontSize = s.fontSize; localStorage.setItem("sa_font_v1", state.fontSize); }
+        }
+        renderAll();
+        alert("进度已导入：已背 " + Object.keys(state.mastered).length + " · 收藏 " + Object.keys(state.fav).length);
+      } catch (err) {
+        alert("导入失败：不是有效的进度 JSON");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  function gotoBank(kind, id) {
+    state.tab = kind;
+    state.search = "";
+    state.bankExpanded[kind + ":" + id] = true;
+    renderAll();
+    setTimeout(function () {
+      var el = document.getElementById("bank-" + id);
+      if (el) el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 60);
+  }
+
+  function gotoLine(lid) {
+    var line = LINE_MAP[lid];
+    if (!line) return;
+    state.tab = "script";
+    state.scene = line.scene;
+    state.search = "";
+    state.speaker = "";
+    state.favOnly = false;
+    state.starOnly = false;
+    state.unmasteredOnly = false;
+    saveLastPos(lid, line.scene);
+    renderAll();
+    setTimeout(function () { scrollToLine(lid); }, 60);
+  }
+
   function renderAll() {
+    applyFont();
     renderTabs();
     renderControls();
     if (state.tab === "script") renderScriptTab();
     else renderBankTab(state.tab);
+    renderBottomBar();
+    updatePlayUI();
   }
 
   function bindEvents() {
@@ -814,6 +1169,15 @@
         } else {
           mediaEl.pause();
         }
+      } else if (btn.id === "m-prev") {
+        navPrev();
+      } else if (btn.id === "m-next") {
+        navNext();
+      } else if (btn.id === "m-replay") {
+        navReplay();
+      } else if (btn.id === "m-loop") {
+        var mid = state.playingId || state.lastLineId;
+        if (mid) playLine(mid, true);
       } else if (btn.hasAttribute("data-off")) {
         var v = btn.getAttribute("data-off");
         if (v === "reset") state.offset = 0;
@@ -837,11 +1201,22 @@
       var t = e.target.closest("button");
       if (!t) return;
       if (t.id === "btn-prev" && state.scene > 1) {
-        stopAll(); state.scene--; renderAll();
+        stopAll(); state.scene--; saveLastPos(null, state.scene); renderAll();
       } else if (t.id === "btn-next" && state.scene > 0 && state.scene < DATA.scenes.length) {
-        stopAll(); state.scene++; renderAll();
+        stopAll(); state.scene++; saveLastPos(null, state.scene); renderAll();
       } else if (t.id === "btn-seq") {
         playSceneSequential();
+      } else if (t.id === "btn-resume") {
+        var ll = LINE_MAP[state.lastLineId];
+        if (ll) {
+          state.scene = ll.scene;
+          state.search = "";
+          renderAll();
+          setTimeout(function () {
+            scrollToLine(ll.id);
+            playSceneSequential(ll.id);
+          }, 80);
+        }
       } else if (t.id === "btn-repeat") {
         state.repeat = !state.repeat;
         localStorage.setItem("sa_read_repeat", state.repeat ? "1" : "0");
@@ -856,9 +1231,17 @@
       } else if (t.id === "btn-unmastered") {
         state.unmasteredOnly = !state.unmasteredOnly;
         renderAll();
+      } else if (t.id === "btn-favonly") {
+        state.favOnly = !state.favOnly;
+        renderAll();
+      } else if (t.id === "btn-more") {
+        state.moreOpen = !state.moreOpen;
+        renderControls();
       } else if (t.id === "btn-expand-all") {
         state.expandAll = !state.expandAll;
         renderAll();
+      } else if (t.id === "btn-export") {
+        exportProgress();
       } else if (t.hasAttribute("data-rate")) {
         state.rate = parseFloat(t.getAttribute("data-rate"));
         localStorage.setItem("sa_rate", String(state.rate));
@@ -867,7 +1250,21 @@
       } else if (t.hasAttribute("data-mask")) {
         state.maskMode = t.getAttribute("data-mask");
         state.revealed = {};
+        state.clozeRevealed = {};
         renderAll();
+      } else if (t.hasAttribute("data-gap")) {
+        state.shadowGap = t.getAttribute("data-gap");
+        localStorage.setItem("sa_shadow_gap_v1", state.shadowGap);
+        renderControls();
+      } else if (t.hasAttribute("data-loops")) {
+        state.loopCount = parseInt(t.getAttribute("data-loops"), 10) || 0;
+        localStorage.setItem("sa_loop_count_v1", String(state.loopCount));
+        renderControls();
+      } else if (t.hasAttribute("data-font")) {
+        state.fontSize = t.getAttribute("data-font");
+        localStorage.setItem("sa_font_v1", state.fontSize);
+        applyFont();
+        renderControls();
       }
     });
 
@@ -875,9 +1272,32 @@
       if (e.target && e.target.id === "scene-select") {
         stopAll();
         state.scene = parseInt(e.target.value, 10);
+        saveLastPos(null, state.scene);
         renderAll();
+      } else if (e.target && e.target.id === "speaker-select") {
+        state.speaker = e.target.value;
+        renderAll();
+      } else if (e.target && e.target.id === "progress-file-input") {
+        var pf = e.target.files && e.target.files[0];
+        if (pf) importProgress(pf);
+        e.target.value = "";
       }
     });
+
+    var bb = document.getElementById("bottom-bar");
+    if (bb) {
+      bb.addEventListener("click", function (e) {
+        var b = e.target.closest("button");
+        if (!b) return;
+        if (b.id === "bb-prev") navPrev();
+        else if (b.id === "bb-next") navNext();
+        else if (b.id === "bb-play") navTogglePlay();
+        else if (b.id === "bb-loop") {
+          var id = state.playingId || state.lastLineId;
+          if (id) playLine(id, true);
+        }
+      });
+    }
 
     document.getElementById("controls").addEventListener("input", function (e) {
       if (e.target && e.target.id === "search-input") {
@@ -906,6 +1326,16 @@
         playLine(parseInt(loopBtn.getAttribute("data-id"), 10), true);
         return;
       }
+      var favBtn = e.target.closest(".fav-btn");
+      if (favBtn) {
+        e.stopPropagation();
+        var fid = parseInt(favBtn.getAttribute("data-id"), 10);
+        if (state.fav[fid]) delete state.fav[fid];
+        else state.fav[fid] = true;
+        saveFav();
+        renderAll();
+        return;
+      }
       var checkBtn = e.target.closest(".check-btn");
       if (checkBtn) {
         e.stopPropagation();
@@ -916,11 +1346,29 @@
         renderAll();
         return;
       }
+      var clozeBtn = e.target.closest("[data-cloze]");
+      if (clozeBtn) {
+        var cid = parseInt(clozeBtn.getAttribute("data-cloze"), 10);
+        state.clozeRevealed[cid] = true;
+        renderScriptTab();
+        return;
+      }
       var rev = e.target.closest("[data-reveal]");
       if (rev) {
         var rlid = parseInt(rev.getAttribute("data-reveal"), 10);
         state.revealed[rlid] = true;
+        state.clozeRevealed[rlid] = true;
         renderScriptTab();
+        return;
+      }
+      var gb = e.target.closest("[data-goto-bank]");
+      if (gb) {
+        gotoBank(gb.getAttribute("data-goto-bank"), gb.getAttribute("data-goto-id"));
+        return;
+      }
+      var gl = e.target.closest("[data-goto-line]");
+      if (gl) {
+        gotoLine(parseInt(gl.getAttribute("data-goto-line"), 10));
         return;
       }
       var exp = e.target.closest("[data-exp]");
@@ -942,7 +1390,9 @@
     });
   }
 
-  fetch("data.json?v=21")
+  applyFont();
+
+  fetch("data.json?v=22")
     .then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();
