@@ -247,7 +247,7 @@
       return;
     }
     dock.hidden = false;
-    var offStr = (state.offset >= 0 ? "+" : "") + state.offset.toFixed(1) + "s";
+    var offStr = "当前 " + (state.offset >= 0 ? "+" : "") + state.offset.toFixed(1);
     var nowLine = state.playingId && LINE_MAP[state.playingId] ? ("#" + state.playingId + " " + LINE_MAP[state.playingId].jp) : state.mediaHint;
 
     var html =
@@ -1184,7 +1184,7 @@
         else state.offset = Math.round((state.offset + parseFloat(v)) * 10) / 10;
         localStorage.setItem("sa_time_offset", String(state.offset));
         var ov = document.getElementById("m-off-val");
-        if (ov) ov.textContent = (state.offset >= 0 ? "+" : "") + state.offset.toFixed(1) + "s";
+        if (ov) ov.textContent = "当前 " + (state.offset >= 0 ? "+" : "") + state.offset.toFixed(1);
       }
     });
 
