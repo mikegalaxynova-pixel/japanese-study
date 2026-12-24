@@ -20,6 +20,8 @@
     expandAll: false,
     moreOpen: false,
     rate: parseFloat(localStorage.getItem("sa_rate") || "0.85"),
+    mediaRate: (function () { var v = parseFloat(localStorage.getItem("sa_media_rate")); return (isFinite(v) && v > 0) ? v : 1.0; })(),
+    audioFx: (function () { var v = localStorage.getItem("sa_audio_fx"); return (v === "vocal" || v === "clean") ? v : "raw"; })(),
     repeat: localStorage.getItem("sa_read_repeat") === "1",
     readZh: localStorage.getItem("sa_read_zh") === "1",
     offset: parseFloat(localStorage.getItem("sa_time_offset") || "0") || 0,
@@ -194,6 +196,149 @@
     return /.(mp4|mkv|webm|mov|m4v|avi)$/i.test(name || "");
   }
 
+  // ---- Rates: local original audio/video vs TTS are independent ----
+  function mediaModeActive() {
+    return !!(state.mediaUrl && state.playSource === "media");
+  }
+  function activeRateValue() {
+    return mediaModeActive() ? state.mediaRate : state.rate;
+  }
+  function applyMediaRate() {
+    if (!mediaEl) return;
+    try { mediaEl.preservesPitch = true; mediaEl.webkitPreservesPitch = true; } catch (e) {}
+    try { mediaEl.defaultPlaybackRate = state.mediaRate; } catch (e) {}
+    mediaEl.playbackRate = state.mediaRate;
+  }
+
+  // ---- Web Audio effects (lazy: raw never touches the graph) ----
+  var fxCtx = null;
+  var fxSource = null;
+  var fxBoundEl = null;
+  var fxGains = null;
+
+  function fxRowHtml() {
+    var modes = [["raw", "原声直出"], ["vocal", "人声清晰"], ["clean", "降环境音"]];
+    return '<div class="fx-grp" role="group" aria-label="语速"><span class="off-lbl">语速</span>' +
+      [0.7, 0.85, 1.0].map(function (r) {
+        return '<button type="button" class="mbtn' + (Math.abs(state.mediaRate - r) < 0.01 ? " on" : "") + '" data-mrate="' + r + '">' + r + 'x</button>';
+      }).join("") + '</div>' +
+      '<div class="fx-grp" role="group" aria-label="音效"><span class="off-lbl">音效</span>' +
+      modes.map(function (m) {
+        return '<button type="button" class="mbtn fxbtn' + (state.audioFx === m[0] ? " on" : "") + '" data-fx="' + m[0] + '">' + m[1] + '</button>';
+      }).join("") + '</div>';
+  }
+  function refreshFxRow() {
+    var row = document.getElementById("m-fxrow");
+    if (row) row.innerHTML = fxRowHtml();
+  }
+
+  function fxFilter(type, freq, q, gain) {
+    var f = fxCtx.createBiquadFilter();
+    f.type = type;
+    f.frequency.value = freq;
+    f.Q.value = q;
+    if (gain != null) f.gain.value = gain;
+    return f;
+  }
+  function fxCompressor(threshold, ratio, knee) {
+    var c = fxCtx.createDynamicsCompressor();
+    c.threshold.value = threshold;
+    c.ratio.value = ratio;
+    c.knee.value = knee;
+    c.attack.value = 0.005;
+    c.release.value = 0.15;
+    return c;
+  }
+
+  function ensureFxGraph() {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC || !mediaEl) return false;
+    try {
+      if (!fxCtx) fxCtx = new AC();
+      if (fxBoundEl !== mediaEl) {
+        if (fxSource) { try { fxSource.disconnect(); } catch (e) {} }
+        fxSource = fxCtx.createMediaElementSource(mediaEl);
+        fxBoundEl = mediaEl;
+        if (!fxGains) {
+          var rawG = fxCtx.createGain(); rawG.gain.value = 1;
+          rawG.connect(fxCtx.destination);
+          // vocal
+          var vHp = fxFilter("highpass", 140, 0.7);
+          var vPk1 = fxFilter("peaking", 2600, 1.0, 4.5);
+          var vPk2 = fxFilter("peaking", 300, 1.0, -2.5);
+          var vLp = fxFilter("lowpass", 7500, 0.7);
+          var vComp = fxCompressor(-20, 3, 18);
+          var vMake = fxCtx.createGain(); vMake.gain.value = 1.15;
+          var vocalG = fxCtx.createGain(); vocalG.gain.value = 0;
+          vHp.connect(vPk1); vPk1.connect(vPk2); vPk2.connect(vLp); vLp.connect(vComp); vComp.connect(vMake); vMake.connect(vocalG); vocalG.connect(fxCtx.destination);
+          // clean: centre (mid) extraction. Mono downmix with explicit channelCount=1 gives (L+R)/2,
+          // and a mono input passes through unchanged.
+          var mid = fxCtx.createGain();
+          mid.channelCount = 1;
+          mid.channelCountMode = "explicit";
+          mid.channelInterpretation = "speakers";
+          var cHp = fxFilter("highpass", 180, 0.8);
+          var cPk = fxFilter("peaking", 2500, 1.1, 5);
+          var cLp = fxFilter("lowpass", 6000, 0.8);
+          var cComp = fxCompressor(-22, 4, 12);
+          var cMake = fxCtx.createGain(); cMake.gain.value = 1.3;
+          var cleanG = fxCtx.createGain(); cleanG.gain.value = 0;
+          mid.connect(cHp); cHp.connect(cPk); cPk.connect(cLp); cLp.connect(cComp); cComp.connect(cMake); cMake.connect(cleanG); cleanG.connect(fxCtx.destination);
+          fxGains = { raw: rawG, vocal: vocalG, clean: cleanG, vocalIn: vHp, cleanIn: mid };
+          applyFxRouting();
+        }
+        fxSource.connect(fxGains.raw);
+        fxSource.connect(fxGains.vocalIn);
+        fxSource.connect(fxGains.cleanIn);
+      }
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function applyFxRouting() {
+    if (!fxGains || !fxCtx) return;
+    var t = fxCtx.currentTime;
+    ["raw", "vocal", "clean"].forEach(function (k) {
+      var g = fxGains[k].gain;
+      var target = state.audioFx === k ? 1 : 0;
+      try {
+        g.cancelScheduledValues(t);
+        g.setValueAtTime(g.value, t);
+        g.linearRampToValueAtTime(target, t + 0.04);
+      } catch (e) { g.value = target; }
+    });
+  }
+
+  function resumeFxIfNeeded() {
+    if (fxCtx && fxCtx.state === "suspended") {
+      try { var p = fxCtx.resume(); if (p && p.catch) p.catch(function () {}); } catch (e) {}
+    }
+  }
+
+  function setAudioFx(mode) {
+    if (mode !== "vocal" && mode !== "clean") mode = "raw";
+    if (mode !== "raw" || fxCtx) {
+      if (!ensureFxGraph()) {
+        if (mode !== "raw") { refreshFxRow(); return; }
+      } else {
+        resumeFxIfNeeded();
+      }
+    }
+    state.audioFx = mode;
+    try { localStorage.setItem("sa_audio_fx", mode); } catch (e) {}
+    applyFxRouting();
+    refreshFxRow();
+  }
+
+  // If a saved effect is vocal/clean, build the graph on the first user gesture (autoplay policies).
+  function restoreSavedFxOnGesture() {
+    if (state.audioFx === "raw" || !mediaEl) return;
+    if (fxBoundEl === mediaEl) { resumeFxIfNeeded(); return; }
+    if (ensureFxGraph()) { resumeFxIfNeeded(); applyFxRouting(); }
+  }
+
   function mountLocalMedia(blob, name, mime, fromCache) {
     stopAll();
     if (state.mediaUrl) {
@@ -280,6 +425,7 @@
           '<button type="button" class="mbtn" id="m-next" title="下一句">⏭</button>' +
           '<button type="button" class="mbtn' + (state.loopId ? " on" : "") + '" id="m-loop" title="循环">🔁</button>' +
         '</div>' +
+        '<div class="media-fxrow" id="m-fxrow">' + fxRowHtml() + '</div>' +
         '<div class="media-subrow">' +
           '<span class="media-now" id="m-now">' + esc(nowLine) + '</span>' +
           '<div class="offset-grp" role="group" aria-label="时间轴微调">' +
@@ -298,8 +444,10 @@
     dock.innerHTML = html;
     mediaEl = document.getElementById("media-el");
     if (mediaEl) {
-      mediaEl.playbackRate = state.rate;
+      applyMediaRate();
       mediaEl.addEventListener("timeupdate", onMediaTimeUpdate);
+      mediaEl.addEventListener("play", function () { restoreSavedFxOnGesture(); resumeFxIfNeeded(); });
+      mediaEl.addEventListener("loadedmetadata", applyMediaRate);
       mediaEl.addEventListener("play", syncAudioBarBtn);
       mediaEl.addEventListener("pause", syncAudioBarBtn);
       mediaEl.addEventListener("loadedmetadata", function () {
@@ -443,7 +591,8 @@
       start = Math.min(start, Math.max(0, mediaEl.duration - 0.3));
       end = Math.min(end, mediaEl.duration);
     }
-    mediaEl.playbackRate = state.rate;
+    applyMediaRate();
+    resumeFxIfNeeded();
     mediaEl.currentTime = start;
     setNowText("#" + line.id + " " + line.speaker + "：" + line.jp);
     var p = mediaEl.play();
@@ -719,9 +868,9 @@
         (state.moreOpen
           ? '<div class="more-panel">' +
               '<div class="row">' +
-                '<div class="chip-group"><span class="chip-lbl">语速</span>' +
+                '<div class="chip-group"><span class="chip-lbl">' + (mediaModeActive() ? "原声语速" : "朗读语速") + '</span>' +
                   [0.7, 0.85, 1.0].map(function (r) {
-                    return '<button type="button" class="btn' + (Math.abs(state.rate - r) < 0.01 ? " active" : "") + '" data-rate="' + r + '">' + r + 'x</button>';
+                    return '<button type="button" class="btn' + (Math.abs(activeRateValue() - r) < 0.01 ? " active" : "") + '" data-rate="' + r + '">' + r + 'x</button>';
                   }).join("") +
                 '</div>' +
                 '<button type="button" class="btn' + (state.repeat ? " active" : "") + '" id="btn-repeat">🔁 读两遍</button>' +
@@ -1038,7 +1187,7 @@
       lastLineId: state.lastLineId,
       lastScene: state.scene,
       settings: {
-        rate: state.rate, repeat: state.repeat, readZh: state.readZh, offset: state.offset,
+        rate: state.rate, mediaRate: state.mediaRate, audioFx: state.audioFx, repeat: state.repeat, readZh: state.readZh, offset: state.offset,
         shadowGap: state.shadowGap, loopCount: state.loopCount, fontSize: state.fontSize
       }
     };
@@ -1069,6 +1218,8 @@
         if (data.settings) {
           var s = data.settings;
           if (s.rate != null) { state.rate = s.rate; localStorage.setItem("sa_rate", String(state.rate)); }
+          if (s.mediaRate != null && isFinite(s.mediaRate)) { state.mediaRate = s.mediaRate; localStorage.setItem("sa_media_rate", String(state.mediaRate)); applyMediaRate(); }
+          if (s.audioFx === "raw" || s.audioFx === "vocal" || s.audioFx === "clean") { state.audioFx = s.audioFx; try { localStorage.setItem("sa_audio_fx", state.audioFx); } catch (e) {} }
           if (s.repeat != null) { state.repeat = !!s.repeat; localStorage.setItem("sa_read_repeat", state.repeat ? "1" : "0"); }
           if (s.readZh != null) { state.readZh = !!s.readZh; localStorage.setItem("sa_read_zh", state.readZh ? "1" : "0"); }
           if (s.offset != null) { state.offset = s.offset; localStorage.setItem("sa_time_offset", String(state.offset)); }
@@ -1143,13 +1294,16 @@
         state.playSource = "media";
         document.getElementById("m-src-media").classList.add("on");
         document.getElementById("m-src-tts").classList.remove("on");
+        resumeFxIfNeeded();
         updatePlayUI();
+        renderControls();
       } else if (btn.id === "m-src-tts") {
         stopAll();
         state.playSource = "tts";
         document.getElementById("m-src-tts").classList.add("on");
         document.getElementById("m-src-media").classList.remove("on");
         updatePlayUI();
+        renderControls();
       } else if (btn.id === "m-toggle-vis") {
         state.videoCollapsed = !state.videoCollapsed;
         var st = document.querySelector(".video-stage");
@@ -1163,12 +1317,21 @@
       } else if (btn.id === "m-play-toggle" && mediaEl) {
         if (mediaEl.paused) {
           clearSegmentWatch();
-          mediaEl.playbackRate = state.rate;
+          applyMediaRate();
+          resumeFxIfNeeded();
           var pr = mediaEl.play();
           if (pr && pr.catch) pr.catch(function () {});
         } else {
           mediaEl.pause();
         }
+      } else if (btn.hasAttribute("data-mrate")) {
+        state.mediaRate = parseFloat(btn.getAttribute("data-mrate")) || 1.0;
+        localStorage.setItem("sa_media_rate", String(state.mediaRate));
+        applyMediaRate();
+        refreshFxRow();
+        renderControls();
+      } else if (btn.hasAttribute("data-fx")) {
+        setAudioFx(btn.getAttribute("data-fx"));
       } else if (btn.id === "m-prev") {
         navPrev();
       } else if (btn.id === "m-next") {
@@ -1243,9 +1406,15 @@
       } else if (t.id === "btn-export") {
         exportProgress();
       } else if (t.hasAttribute("data-rate")) {
-        state.rate = parseFloat(t.getAttribute("data-rate"));
-        localStorage.setItem("sa_rate", String(state.rate));
-        if (mediaEl) mediaEl.playbackRate = state.rate;
+        var rv = parseFloat(t.getAttribute("data-rate"));
+        if (mediaModeActive()) {
+          state.mediaRate = rv;
+          localStorage.setItem("sa_media_rate", String(rv));
+          applyMediaRate();
+        } else {
+          state.rate = rv;
+          localStorage.setItem("sa_rate", String(state.rate));
+        }
         renderControls();
       } else if (t.hasAttribute("data-mask")) {
         state.maskMode = t.getAttribute("data-mask");
@@ -1390,9 +1559,15 @@
     });
   }
 
+
+
+  ["pointerdown", "touchend", "keydown"].forEach(function (ev) {
+    document.addEventListener(ev, restoreSavedFxOnGesture, true);
+  });
+
   applyFont();
 
-  fetch("data.json?v=23")
+  fetch("data.json?v=24")
     .then(function (r) {
       if (!r.ok) throw new Error("HTTP " + r.status);
       return r.json();

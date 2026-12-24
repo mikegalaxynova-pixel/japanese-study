@@ -469,3 +469,11 @@ body.has-bottom-bar { padding-bottom: calc(72px + env(safe-area-inset-bottom)); 
 .jp-txt, .yomi-txt, .zh-txt, .media-now, .media-title {
   overflow-wrap: anywhere; word-break: break-word;
 }
+
+/* ---- v24: sticky speed + audio fx row ---- */
+.media-fxrow { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; margin: 6px 0 2px; }
+.fx-grp { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.media-fxrow .mbtn { min-height: 34px; padding: 5px 10px; }
+.media-fxrow .fxbtn.on { background: var(--indigo); border-color: var(--indigo); color: #fff; }
+@media (prefers-color-scheme: dark) { .media-fxrow .fxbtn.on { color: #0f172a; } }
+@media (max-width: 390px) { .media-fxrow .mbtn { padding: 5px 8px; font-size: 0.86rem; } }
